@@ -7,19 +7,16 @@ import dev.sandpaper.api.settings.SettingsPage;
 import dev.sandpaper.client.font.FontPicker;
 import dev.sandpaper.client.font.SandpaperFonts;
 import dev.sandpaper.client.gui.AeroConfigScreen;
-import dev.sandpaper.client.gui.AeroPainter;
-import dev.sandpaper.client.gui.AeroTheme;
 import dev.sandpaper.client.gui.SettingsContributions;
-import dev.sandpaper.client.gui.options.Opt;
+import dev.sandpaper.client.gui.theme.SpecialCenterpiece;
 import dev.sandpaper.config.FontScope;
 import dev.sandpaper.config.SandpaperConfig;
-import dev.sandpaper.core.WorkPool;
 import dev.sandpaper.font.FontLibrary.Face;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
-import java.util.function.DoubleConsumer;
-import java.util.function.DoubleSupplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.Screen;
@@ -33,18 +30,6 @@ public final class SandpaperConfigScreen implements SettingsContributor {
             new SystemToast.SystemToastId();
     private static final SystemToast.SystemToastId FONT_PICK_DROPPED_TOAST =
             new SystemToast.SystemToastId();
-    // Minimum share slider percent.
-    private static final int MIN_SHARE_PERCENT =
-            sharePercent(SandpaperConfig.MIN_SHARE, Integer.MIN_VALUE, Integer.MAX_VALUE);
-    // Top of both share sliders.
-    private static final int MAX_SHARE_PERCENT =
-            sharePercent(SandpaperConfig.MAX_SHARE, Integer.MIN_VALUE, Integer.MAX_VALUE);
-    // Floor slider snap increment, in microseconds.
-    private static final int FLOOR_STEP = 50;
-    // Ceiling slider snap increment, in microseconds.
-    private static final int CEILING_STEP = 250;
-    // Queue slider snap increment, in jobs.
-    private static final int QUEUE_STEP = 16;
     private static final SandpaperConfig DEFAULT_CONFIG = new SandpaperConfig();
     private static final Identifier SCHEDULING_ID =
             Identifier.fromNamespaceAndPath(Sandpaper.MOD_ID, "scheduling");
@@ -54,32 +39,15 @@ public final class SandpaperConfigScreen implements SettingsContributor {
             Identifier.fromNamespaceAndPath(Sandpaper.MOD_ID, "appearance");
     private static final int FONT_SIZE_STEP = 5;
     private static final float OVERSAMPLE_STEP = 0.5f;
-    private static boolean stagedSectionThemes = false;
-    private static AeroTheme.Treatment stagedTreatment = AeroTheme.Treatment.AERO;
-    // Indexes of the staged theme and accent.
-    private static int stagedThemeIndex = SandpaperConfig.COLOURS.indexOf(
-            SandpaperConfig.DEFAULT_COLOUR);
-    private static int stagedAccentIndex = SandpaperConfig.COLOURS.indexOf(
-            SandpaperConfig.DEFAULT_COLOUR);
+    private static FaceLabels cachedFaceLabels;
     // Called reflectively by the mod loader.
     public SandpaperConfigScreen() {
     }
     // Opens the shared settings screen.
     public static Screen create(Screen parent) {
-        SandpaperConfig live = Sandpaper.config();
-        stagedTreatment = treatmentNamed(live.treatment);
-        stagedSectionThemes = live.sectionThemes;
-        stagedThemeIndex = SandpaperConfig.COLOURS.indexOf(
-                SandpaperConfig.normaliseColour(live.themeColour));
-        stagedAccentIndex = SandpaperConfig.COLOURS.indexOf(
-                SandpaperConfig.normaliseColour(live.accentColour));
-        AeroPainter.setTreatmentSupplier(() -> stagedTreatment);
-        AeroPainter.setSectionThemesSupplier(() -> stagedSectionThemes);
-        return new AeroConfigScreen(parent,
-                Component.translatable("sandpaper.screen.title"),
-                SandpaperFonts::lettering);
+        return AeroConfigScreen.forMod(parent, Component.translatable("sandpaper.screen.title"),
+                SandpaperFonts::lettering, Sandpaper.MOD_ID, null);
     }
-    // Sandpaper's settings page.
     @Override
     public List<SettingsPage> pages() {
         SandpaperConfig live = Sandpaper.config();
@@ -91,12 +59,16 @@ public final class SandpaperConfigScreen implements SettingsContributor {
                 new SettingsPage(
                         LETTERING_ID,
                         Component.translatable("sandpaper.config.category.lettering"),
-                        List.of(lettering(live, DEFAULT_CONFIG,
-                                SandpaperFonts.fonts().faces()))),
+                        lettering(live, DEFAULT_CONFIG, SandpaperFonts.fonts().faces())),
                 new SettingsPage(
                         APPEARANCE_ID,
                         Component.translatable("sandpaper.config.category.appearance"),
-                        List.of(appearance(live, DEFAULT_CONFIG), themes(live, DEFAULT_CONFIG))));
+                        List.of(themes(live, DEFAULT_CONFIG))));
+    }
+    // Wakes the Clear sanding row after each stroke.
+    @Override
+    public void screenOpened(Rules rules) {
+        SpecialCenterpiece.onSandingEnded(rules::askAgain);
     }
     // Returns true when the write was accepted.
     @Override
@@ -125,132 +97,6 @@ public final class SandpaperConfigScreen implements SettingsContributor {
         SystemToast.addOrUpdate(client.gui.toastManager(), id, title, body);
         return true;
     }
-    private static final class StagedBudget {
-        private int stagedFloor;
-        private int stagedRenderCeiling;
-        private int stagedTickCeiling;
-        StagedBudget(int stagedFloor, int stagedRenderCeiling, int stagedTickCeiling) {
-            this.stagedFloor = stagedFloor;
-            this.stagedRenderCeiling = stagedRenderCeiling;
-            this.stagedTickCeiling = stagedTickCeiling;
-        }
-    }
-    private static final Component RENDER_SHARE_NAME =
-            Component.translatable("sandpaper.option.render_share");
-    private static final Component RENDER_SHARE_DESC =
-            Component.translatable("sandpaper.option.render_share.desc");
-    private static final Component TICK_SHARE_NAME =
-            Component.translatable("sandpaper.option.tick_share");
-    private static final Component TICK_SHARE_DESC =
-            Component.translatable("sandpaper.option.tick_share.desc");
-    private static SettingsGroup budgets(SandpaperConfig c, SandpaperConfig defaults) {
-        StagedBudget staged = new StagedBudget(c.floorMicros, c.renderCeilingMicros,
-                c.tickCeilingMicros);
-        return new SettingsGroup(
-                Component.translatable("sandpaper.config.group.budgets"),
-                Component.translatable("sandpaper.config.group.budgets.desc"),
-                List.of(
-                        shareRow(RENDER_SHARE_NAME,
-                                RENDER_SHARE_DESC,
-                                defaults.renderShare,
-                                () -> c.renderShare,
-                                v -> c.renderShare = v),
-                        shareRow(TICK_SHARE_NAME,
-                                TICK_SHARE_DESC,
-                                defaults.tickShare,
-                                () -> c.tickShare,
-                                v -> c.tickShare = v),
-                        // Bounded by both ceilings.
-                        new OptionSpec.IntSlider(
-                                Component.translatable("sandpaper.option.floor"),
-                                Component.translatable("sandpaper.option.floor.desc"),
-                                defaults.floorMicros,
-                                c.floorMicros,
-                                v -> c.floorMicros = v,
-                                SandpaperConfig.MIN_FLOOR_MICROS,
-                                SandpaperConfig.MAX_FLOOR_MICROS,
-                                FLOOR_STEP,
-                                null,
-                                v -> staged.stagedFloor = v,
-                                null,
-                                () -> Math.min(staged.stagedFloor,
-                                        floorSliderMax(staged.stagedRenderCeiling,
-                                                staged.stagedTickCeiling,
-                                                SandpaperConfig.MIN_FLOOR_MICROS,
-                                                SandpaperConfig.MAX_FLOOR_MICROS))),
-                        new OptionSpec.IntSlider(
-                                Component.translatable("sandpaper.option.render_ceiling"),
-                                Component.translatable("sandpaper.option.render_ceiling.desc"),
-                                defaults.renderCeilingMicros,
-                                c.renderCeilingMicros,
-                                v -> c.renderCeilingMicros = v,
-                                SandpaperConfig.MIN_CEILING_MICROS,
-                                SandpaperConfig.MAX_CEILING_MICROS, CEILING_STEP,
-                                null,
-                                v -> staged.stagedRenderCeiling = v),
-                        new OptionSpec.IntSlider(
-                                Component.translatable("sandpaper.option.tick_ceiling"),
-                                Component.translatable("sandpaper.option.tick_ceiling.desc"),
-                                defaults.tickCeilingMicros,
-                                c.tickCeilingMicros,
-                                v -> c.tickCeilingMicros = v,
-                                SandpaperConfig.MIN_CEILING_MICROS,
-                                SandpaperConfig.MAX_CEILING_MICROS, CEILING_STEP,
-                                null,
-                                v -> staged.stagedTickCeiling = v),
-                        new OptionSpec.IntSlider(
-                                Component.translatable("sandpaper.option.apply_per_tick"),
-                                Component.translatable("sandpaper.option.apply_per_tick.desc"),
-                                defaults.applyPerTick,
-                                c.applyPerTick,
-                                v -> c.applyPerTick = v,
-                                SandpaperConfig.MIN_APPLY, SandpaperConfig.MAX_APPLY, 1)));
-    }
-    // Same clamp as normalise().
-    static int floorSliderMax(int renderCeilingMicros, int tickCeilingMicros,
-            int sliderMin, int saveClamp) {
-        return Math.clamp(Math.min(renderCeilingMicros, tickCeilingMicros),
-                sliderMin, saveClamp);
-    }
-    private static SettingsGroup threads(SandpaperConfig c, SandpaperConfig defaults) {
-        int processors = Runtime.getRuntime().availableProcessors();
-        boolean[] workerTouched = {false};
-        return new SettingsGroup(
-                Component.translatable("sandpaper.config.group.threads"),
-                Component.translatable("sandpaper.config.group.threads.desc",
-                        WorkPool.defaultThreads(), processors),
-                List.of(
-                        new OptionSpec.IntSlider(
-                                Component.translatable("sandpaper.option.worker_threads"),
-                                Component.translatable("sandpaper.option.worker_threads.desc"),
-                                defaults.workerThreads,
-                                c.workerThreads,
-                                v -> c.workerThreads = workerThreadsToStore(v,
-                                        c.workerThreads, workerTouched[0]),
-                                SandpaperConfig.MIN_WORKER_THREADS,
-                                workerThreadSliderMax(processors,
-                                        SandpaperConfig.MAX_WORKER_THREADS),
-                                1,
-                                null,
-                                v -> workerTouched[0] = true,
-                                null,
-                                null),
-                        new OptionSpec.IntSlider(
-                                Component.translatable("sandpaper.option.queue_capacity"),
-                                Component.translatable("sandpaper.option.queue_capacity.desc"),
-                                defaults.queueCapacity,
-                                c.queueCapacity,
-                                v -> c.queueCapacity = v,
-                                SandpaperConfig.MIN_QUEUE, SandpaperConfig.MAX_QUEUE,
-                                QUEUE_STEP)));
-    }
-    // Minimum slider value of two.
-    static int workerThreadSliderMax(int processors, int saveClamp) {
-        return Math.min(saveClamp, Math.max(2, processors));
-    }
-    static int workerThreadsToStore(int staged, int current, boolean touched) {
-        return touched ? staged : current;
-    }
     private static SettingsGroup diagnostics(SandpaperConfig c, SandpaperConfig defaults) {
         return new SettingsGroup(
                 Component.translatable("sandpaper.config.group.diagnostics"),
@@ -268,169 +114,25 @@ public final class SandpaperConfigScreen implements SettingsContributor {
                                 c.verboseLogging,
                                 v -> c.verboseLogging = v)));
     }
-    private static SettingsGroup appearance(SandpaperConfig c, SandpaperConfig defaults) {
-        List<String> treatments = SandpaperConfig.TREATMENTS;
-        List<String> colours = SandpaperConfig.COLOURS;
-        List<Component> colourLabels = colourLabels(colours);
-        int customIndex = colours.indexOf("custom");
-        return new SettingsGroup(
-                Component.translatable("sandpaper.config.group.appearance"),
-                List.of(
-                        new OptionSpec.Choice(
-                                Component.translatable("sandpaper.option.treatment"),
-                                Component.translatable("sandpaper.option.treatment.desc"),
-                                List.of(Component.translatable("sandpaper.option.treatment.aero"),
-                                        Component.translatable("sandpaper.option.treatment.liquid"),
-                                        Component.translatable("sandpaper.option.treatment.clear")),
-                                treatments.indexOf(SandpaperConfig.normaliseTreatment(
-                                        defaults.treatment)),
-                                treatments.indexOf(SandpaperConfig.normaliseTreatment(c.treatment)),
-                                index -> {
-                                    c.treatment = treatments.get(index);
-                                    stageTreatment(treatments, index);
-                                },
-                                null,
-                                index -> stageTreatment(treatments, index)),
-                        new OptionSpec.Choice(
-                                Component.translatable("sandpaper.option.theme_colour"),
-                                Component.translatable("sandpaper.option.theme_colour.desc"),
-                                colourLabels,
-                                colours.indexOf(SandpaperConfig.normaliseColour(
-                                        defaults.themeColour)),
-                                colours.indexOf(SandpaperConfig.normaliseColour(c.themeColour)),
-                                index -> {
-                                    c.themeColour = colours.get(index);
-                                    stagedThemeIndex = index;
-                                    applyColours(c);
-                                },
-                                null,
-                                index -> stagedThemeIndex = index),
-                        new OptionSpec.Colour(
-                                Component.translatable("sandpaper.option.theme_colour_custom"),
-                                Component.translatable("sandpaper.option.theme_colour_custom.desc"),
-                                0xFF46DCC6,
-                                blankAsNull(c.themeCustom),
-                                value -> {
-                                    c.themeCustom = value;
-                                    applyColours(c);
-                                },
-                                () -> stagedThemeIndex == customIndex,
-                                null),
-                        new OptionSpec.Choice(
-                                Component.translatable("sandpaper.option.accent_colour"),
-                                Component.translatable("sandpaper.option.accent_colour.desc"),
-                                colourLabels,
-                                colours.indexOf(SandpaperConfig.normaliseColour(
-                                        defaults.accentColour)),
-                                colours.indexOf(SandpaperConfig.normaliseColour(c.accentColour)),
-                                index -> {
-                                    c.accentColour = colours.get(index);
-                                    stagedAccentIndex = index;
-                                    applyColours(c);
-                                },
-                                null,
-                                index -> stagedAccentIndex = index),
-                        new OptionSpec.Colour(
-                                Component.translatable("sandpaper.option.accent_colour_custom"),
-                                Component.translatable("sandpaper.option.accent_colour_custom.desc"),
-                                0xFF46DCC6,
-                                blankAsNull(c.accentCustom),
-                                value -> {
-                                    c.accentCustom = value;
-                                    applyColours(c);
-                                },
-                                () -> stagedAccentIndex == customIndex,
-                                null)));
-    }
     private static SettingsGroup themes(SandpaperConfig c, SandpaperConfig defaults) {
         return new SettingsGroup(
                 Component.translatable("sandpaper.config.group.themes"),
                 List.of(
-                        new OptionSpec.Toggle(
-                                Component.translatable("sandpaper.option.section_themes"),
-                                Component.translatable("sandpaper.option.section_themes.desc"),
-                                defaults.sectionThemes,
-                                c.sectionThemes,
-                                value -> {
-                                    c.sectionThemes = value;
-                                    stagedSectionThemes = value;
-                                },
-                                null,
-                                value -> stagedSectionThemes = value)));
+                        new OptionSpec.Button(
+                                Component.translatable("sandpaper.option.clear_sanding"),
+                                Component.translatable("sandpaper.option.clear_sanding.desc"),
+                                Component.translatable("sandpaper.option.clear_sanding.button"),
+                                SpecialCenterpiece::clearActiveSanding,
+                                SpecialCenterpiece::hasSanding)));
     }
-    private static String blankAsNull(String text) {
-        return text == null || text.isBlank() ? null : text;
-    }
-    private static void stageTreatment(List<String> treatments, int index) {
-        stagedTreatment = treatmentNamed(treatments.get(index));
-    }
-    private static List<Component> colourLabels(List<String> colours) {
-        List<Component> labels = new ArrayList<>(colours.size());
-        for (String id : colours) {
-            labels.add(colourLabel(id));
-        }
-        return labels;
-    }
-    private static Component colourLabel(String id) {
-        return switch (id) {
-            case "default" -> Component.translatable("sandpaper.option.colour.default");
-            case "blue" -> Component.translatable("sandpaper.option.colour.blue");
-            case "red" -> Component.translatable("sandpaper.option.colour.red");
-            case "green" -> Component.translatable("sandpaper.option.colour.green");
-            case "purple" -> Component.translatable("sandpaper.option.colour.purple");
-            case "amber" -> Component.translatable("sandpaper.option.colour.amber");
-            case "royal_purple" -> Component.translatable("sandpaper.option.colour.royal_purple");
-            case "pastel_pink" -> Component.translatable("sandpaper.option.colour.pastel_pink");
-            case "custom" -> Component.translatable("sandpaper.option.colour.custom");
-            default -> Component.literal(id);
-        };
-    }
-    public static void applyColours(SandpaperConfig c) {
-        AeroTheme.useColours(resolveColour(c.themeColour, c.themeCustom),
-                resolveColour(c.accentColour, c.accentCustom));
-    }
-    private static int resolveColour(String id, String customText) {
-        String chosen = SandpaperConfig.normaliseColour(id);
-        if ("custom".equals(chosen)) {
-            Opt.Swatch swatch = Opt.Swatch.parse(customText, 0xFF);
-            return swatch == null || swatch.preset() == Opt.Swatch.Preset.DEFAULT
-                    ? AeroTheme.SHIPPED_COLOUR
-                    : swatch.resolve(0xFF46DCC6) & 0xFFFFFF;
-        }
-        return presetRgb(chosen);
-    }
-    // Preset colours as RGB.
-    private static int presetRgb(String id) {
-        return switch (id) {
-            case "blue" -> 0x3B82F6;
-            case "red" -> 0xE0453A;
-            case "green" -> 0x4CAF50;
-            case "purple" -> 0x9B59D0;
-            case "amber" -> 0xE0A33A;
-            case "royal_purple" -> 0x7851A9;
-            case "pastel_pink" -> 0xFFD1DC;
-            default -> AeroTheme.SHIPPED_COLOUR;
-        };
-    }
-    // Maps a treatment name to its drawing treatment.
-    private static AeroTheme.Treatment treatmentNamed(String name) {
-        String chosen = SandpaperConfig.normaliseTreatment(name);
-        if (SandpaperConfig.LIQUID_TREATMENT.equals(chosen)) {
-            return AeroTheme.Treatment.LIQUID;
-        }
-        if (SandpaperConfig.CLEAR_TREATMENT.equals(chosen)) {
-            return AeroTheme.Treatment.CLEAR;
-        }
-        return AeroTheme.Treatment.AERO;
-    }
-    private static SettingsGroup lettering(SandpaperConfig c, SandpaperConfig defaults,
+    private static List<SettingsGroup> lettering(SandpaperConfig c, SandpaperConfig defaults,
             List<Face> faces) {
         String stored = SandpaperConfig.normaliseFontId(c.fontId);
         List<String> ids = faceIds(faces, stored);
         String[] chosen = {stored};
         BooleanSupplier picked = () -> !chosen[0].isEmpty();
         List<FontScope> scopes = List.of(FontScope.values());
-        return new SettingsGroup(
+        return List.of(new SettingsGroup(
                 Component.translatable("sandpaper.config.group.font"),
                 List.of(
                         new OptionSpec.Choice(
@@ -472,7 +174,10 @@ public final class SandpaperConfigScreen implements SettingsContributor {
                                 SandpaperConfig.MAX_FONT_OVERSAMPLE,
                                 OVERSAMPLE_STEP,
                                 picked,
-                                null),
+                                null))),
+                new SettingsGroup(
+                Component.translatable("sandpaper.config.group.font_files"),
+                List.of(
                         new OptionSpec.Button(
                                 Component.translatable("sandpaper.option.font_add"),
                                 Component.translatable("sandpaper.option.font_add.desc"),
@@ -488,7 +193,7 @@ public final class SandpaperConfigScreen implements SettingsContributor {
                                 Component.translatable("sandpaper.option.font_folder"),
                                 Component.translatable("sandpaper.option.font_folder.desc"),
                                 Component.translatable("sandpaper.option.font_folder.button"),
-                                () -> FontPicker.openFolder(SandpaperFonts.fontDirectory()))));
+                                () -> FontPicker.openFolder(SandpaperFonts.fontDirectory())))));
     }
     private static List<String> faceIds(List<Face> faces, String stored) {
         List<String> ids = new ArrayList<>(faces.size() + 2);
@@ -501,39 +206,61 @@ public final class SandpaperConfigScreen implements SettingsContributor {
         }
         return List.copyOf(ids);
     }
+    private static final class FaceLabels {
+        final List<Face> faces;
+        final long revision;
+        final Map<String, Component> labels;
+        FaceLabels(List<Face> faces, long revision, Map<String, Component> labels) {
+            this.faces = faces;
+            this.revision = revision;
+            this.labels = labels;
+        }
+        List<Face> faces() { return faces; }
+        long revision() { return revision; }
+        Map<String, Component> labels() { return labels; }
+    }
     private static List<Component> faceLabels(List<Face> faces, List<String> ids) {
+        Map<String, Component> available = cachedLabelsFor(faces);
         List<Component> labels = new ArrayList<>(ids.size());
         for (String id : ids) {
-            labels.add(faceLabel(faces, id));
+            Component label = available.get(id);
+            labels.add(label == null ? unlistedFaceLabel(id) : label);
         }
         return labels;
     }
-    private static Component faceLabel(List<Face> faces, String id) {
+    private static Map<String, Component> cachedLabelsFor(List<Face> faces) {
+        FaceLabels before = cachedFaceLabels;
+        long revision = SandpaperFonts.fonts().scanRevision();
+        // A rescan changes the revision, so labels are checked again.
+        if (before != null && before.faces() == faces && before.revision() == revision) {
+            return before.labels();
+        }
+        Map<String, Component> labels = HashMap.newHashMap(faces.size());
+        for (Face face : faces) {
+            String id = face.id();
+            labels.put(id, SandpaperFonts.usableFace(id)
+                    ? Component.literal(face.displayName()) : unavailableFaceLabel(id));
+        }
+        FaceLabels next = new FaceLabels(faces, revision, Map.copyOf(labels));
+        cachedFaceLabels = next;
+        return next.labels();
+    }
+    private static Component unlistedFaceLabel(String id) {
         if (id.isEmpty()) {
             return Component.translatable("sandpaper.option.font_face.default");
         }
-        if (!SandpaperFonts.usableFace(id)) {
-            return Component.translatableWithFallback("sandpaper.option.font_face.unavailable",
-                    "unavailable: %s", id);
-        }
-        for (Face face : faces) {
-            if (face.id().equals(id)) {
-                return Component.literal(face.displayName());
-            }
-        }
-        return Component.literal(id);
+        return SandpaperFonts.usableFace(id) ? Component.literal(id) : unavailableFaceLabel(id);
+    }
+    private static Component unavailableFaceLabel(String id) {
+        return Component.translatableWithFallback("sandpaper.option.font_face.unavailable",
+                "Unavailable: %s", id);
     }
     private static List<Component> scopeLabels(List<FontScope> scopes) {
         List<Component> labels = new ArrayList<>(scopes.size());
         for (FontScope scope : scopes) {
-            labels.add(switch (scope) {
-                case LETTERING -> Component.translatableWithFallback(
-                        "sandpaper.option.font_scope.lettering",
-                        "settings and map lettering");
-                case EVERYTHING -> Component.translatableWithFallback(
-                        "sandpaper.option.font_scope.everything",
-                        "every font in the game");
-            });
+            labels.add(scope == FontScope.LETTERING
+                    ? Component.translatableWithFallback("sandpaper.option.font_scope.lettering", "Settings and Map")
+                    : Component.translatableWithFallback("sandpaper.option.font_scope.everything", "Every Game Font"));
         }
         return labels;
     }
@@ -561,34 +288,5 @@ public final class SandpaperConfigScreen implements SettingsContributor {
                         "Font not selected"),
                 Component.translatableWithFallback("sandpaper.toast.font_pick_dropped.body",
                         "Font copied, not selected. Open settings to choose it"));
-    }
-    private static OptionSpec shareRow(Component name, Component description, double shipped,
-            DoubleSupplier current, DoubleConsumer sink) {
-        boolean[] touched = {false};
-        return new OptionSpec.IntSlider(name, description,
-                sharePercent(shipped, MIN_SHARE_PERCENT, MAX_SHARE_PERCENT),
-                sharePercent(current.getAsDouble(), MIN_SHARE_PERCENT, MAX_SHARE_PERCENT),
-                percent -> sink.accept(shareToStore(percent, current.getAsDouble(),
-                        shipped, touched[0], MIN_SHARE_PERCENT, MAX_SHARE_PERCENT)),
-                MIN_SHARE_PERCENT, MAX_SHARE_PERCENT, 1,
-                null,
-                v -> touched[0] = true);
-    }
-    // Rounds to the nearest percent.
-    static int sharePercent(double share, int minPercent, int maxPercent) {
-        return Math.clamp(Math.round(share * 100.0), minPercent, maxPercent);
-    }
-    static double shareFromPercent(int percent, double current, double shipped, boolean touched,
-            int minPercent, int maxPercent) {
-        if (!touched) {
-            return current;
-        }
-        return sharePercent(shipped, minPercent, maxPercent) == percent
-                ? shipped
-                : percent / 100.0;
-    }
-    static double shareToStore(int percent, double current, double shipped, boolean touched,
-            int minPercent, int maxPercent) {
-        return shareFromPercent(percent, current, shipped, touched, minPercent, maxPercent);
     }
 }

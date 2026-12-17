@@ -8,37 +8,100 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 public final class FontLibrary {
     public static final float MIN_AUTO_SIZE = 1f;
     public static final float MAX_AUTO_SIZE = 32f;
-    public static final List<String> FONT_FILE_EXTENSIONS = List.of(".ttf", ".otf");
-    public static final List<String> FONT_FILE_PATTERNS = FONT_FILE_EXTENSIONS.stream()
+    public static final List<String> FONT_FILE_EXTENSIONS = List.of(".ttf");
+    // The dialog offers only what the safety gate admits.
+    public static final List<String> PICKER_FILE_EXTENSIONS = List.of(".ttf");
+    public static final List<String> FONT_FILE_PATTERNS = PICKER_FILE_EXTENSIONS.stream()
             .map(extension -> "*" + extension).toList();
     public static final String FONT_FILE_DESCRIPTION = "Font files ("
             + String.join(", ", FONT_FILE_PATTERNS) + ")";
     private static final int FONT_SCAN_DEPTH = 4;
     private static final String TTF_DIRECTORY = "font/";
     private static final String TTF_SUFFIX = ".ttf";
-    public record Face(String id, String displayName, Path file, Float autoSize) {
+    public static final class Face {
+        private final String id;
+        private final String displayName;
+        private final Path file;
+        private volatile Float autoSize;
+        private volatile boolean sized;
+        public Face(String id, String displayName, Path file, Float autoSize) {
+            this(id, displayName, file);
+            this.autoSize = autoSize;
+            this.sized = true;
+        }
+        Face(String id, String displayName, Path file) {
+            this.id = id;
+            this.displayName = displayName;
+            this.file = file;
+        }
+        public String id() {
+            return id;
+        }
+        public String displayName() {
+            return displayName;
+        }
+        public Path file() {
+            return file;
+        }
+        // Read on first call, then cached. Failure caches null.
+        public Float autoSize() {
+            if (!sized) {
+                synchronized (this) {
+                    if (!sized) {
+                        autoSize = FontTableReader.autoSize(file);
+                        sized = true;
+                    }
+                }
+            }
+            return autoSize;
+        }
+        // Size is not identity, so equals never reads the file.
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Face face && Objects.equals(id, face.id)
+                    && Objects.equals(displayName, face.displayName)
+                    && Objects.equals(file, face.file);
+        }
+        @Override
+        public int hashCode() {
+            return Objects.hash(id, displayName, file);
+        }
+        @Override
+        public String toString() {
+            return "Face[id=" + id + ", displayName=" + displayName + ", file=" + file + "]";
+        }
     }
-    private record Scan(Map<String, Face> byId, List<Face> listed,
-            Map<String, Revision> revisions) {
+    private static final class Scan {
+        final Map<String, Face> byId;
+        final List<Face> listed;
+        final Map<String, Revision> revisions;
+        Scan(Map<String, Face> byId, List<Face> listed, Map<String, Revision> revisions) {
+            this.byId = byId;
+            this.listed = listed;
+            this.revisions = revisions;
+        }
+        Map<String, Face> byId() { return byId; }
+        List<Face> listed() { return listed; }
+        Map<String, Revision> revisions() { return revisions; }
     }
     public static final class Snapshot {
         private final Scan contents;
@@ -51,13 +114,25 @@ public final class FontLibrary {
     }
     private record Revision(long size, FileTime modified) {
     }
-    private record Discovered(Path file, String fileName, Revision revision, Float autoSize) {
+    private static final class Discovered {
+        final Path file;
+        final String fileName;
+        final Revision revision;
+        Discovered(Path file, String fileName, Revision revision) {
+            this.file = file;
+            this.fileName = fileName;
+            this.revision = revision;
+        }
+        Path file() { return file; }
+        String fileName() { return fileName; }
+        Revision revision() { return revision; }
     }
     private final Path directory;
     private volatile Path directoryRealPath;
     private final Consumer<String> note;
     private volatile Scan scan =
             new Scan(Collections.emptyMap(), List.of(), Collections.emptyMap());
+    private final AtomicLong scanRevision = new AtomicLong();
     public FontLibrary(Path directory) {
         this(directory, line -> System.err.println(CoreLog.STANDARD_ERROR_PREFIX + line));
     }
@@ -67,6 +142,15 @@ public final class FontLibrary {
     }
     public Path directory() {
         return directory;
+    }
+    // One unreadable entry must not end the walk.
+    static FileVisitResult skipUnreadable(Path path, IOException failure,
+            Consumer<String> note, boolean[] reported) {
+        if (!reported[0]) {
+            reported[0] = true;
+            note.accept("could not read " + path + ": " + failure + " (skipped).");
+        }
+        return FileVisitResult.CONTINUE;
     }
     public boolean refresh() {
         return adopt(scan());
@@ -102,18 +186,23 @@ public final class FontLibrary {
                     @Override
                     public FileVisitResult visitFile(Path path, BasicFileAttributes attributes) {
                         Path fileName = path.getFileName();
-                        if (fileName == null || depth < 0) {
+                        if (fileName == null || depth < 0 || attributes.isSymbolicLink()
+                                || attributes.isOther() || !attributes.isRegularFile()) {
                             return FileVisitResult.CONTINUE;
                         }
                         String name = fileName.toString();
                         if (isFontFile(name) && realDirectory != null && inside[depth]) {
                             Revision revision = revisionOf(path);
                             if (revision != null) {
-                                found.add(new Discovered(path, name, revision,
-                                        FontTableReader.autoSize(path)));
+                                found.add(new Discovered(path, name, revision));
                             }
                         }
                         return FileVisitResult.CONTINUE;
+                    }
+                    private final boolean[] reported = new boolean[1];
+                    @Override
+                    public FileVisitResult visitFileFailed(Path path, IOException failure) {
+                        return skipUnreadable(path, failure, note, reported);
                     }
                     @Override
                     public FileVisitResult postVisitDirectory(Path folder, IOException failed)
@@ -154,7 +243,7 @@ public final class FontLibrary {
                             nextSuffix);
                     taken.add(id);
                 }
-                built.put(id, new Face(id, displays[i], each.file(), each.autoSize()));
+                built.put(id, new Face(id, displays[i], each.file()));
                 revisions.put(id, each.revision());
             }
         }
@@ -167,7 +256,12 @@ public final class FontLibrary {
         boolean changed = !before.byId().equals(next.byId())
                 || !before.revisions().equals(next.revisions());
         scan = next;
+        scanRevision.incrementAndGet();
         return changed;
+    }
+    // Rises by one each time the library adopts a scan.
+    public long scanRevision() {
+        return scanRevision.get();
     }
     public static boolean isFontFile(String fileName) {
         if (fileName == null) {
@@ -185,8 +279,9 @@ public final class FontLibrary {
         try {
             BasicFileAttributes attributes = file.getFileSystem().provider()
                     .readAttributesIfExists(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            return attributes == null || !attributes.isRegularFile() ? null
-                    : new Revision(attributes.size(), attributes.lastModifiedTime());
+            return attributes == null || attributes.isSymbolicLink() || attributes.isOther()
+                    || !attributes.isRegularFile()
+                    ? null : new Revision(attributes.size(), attributes.lastModifiedTime());
         } catch (IOException unreadable) {
             return null;
         }
@@ -288,20 +383,34 @@ public final class FontLibrary {
     }
     public static boolean looksLikeTrueType(Path file) {
         Boolean sniffed = readTrueTypeSniff(file);
-        return sniffed == null || sniffed.booleanValue();
+        return sniffed != null && sniffed.booleanValue();
     }
+    // Null when the file cannot be read.
     private static Boolean readTrueTypeSniff(Path file) {
+        if (file == null) {
+            return null;
+        }
+        try {
+            BasicFileAttributes own = Files.readAttributes(file, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (own.isSymbolicLink() || own.isOther() || !own.isRegularFile()) {
+                return null;
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            return null;
+        }
         byte[] tag = new byte[4];
-        try (InputStream in = Files.newInputStream(file)) {
+        try (InputStream in = Files.newInputStream(file, StandardOpenOption.READ,
+                LinkOption.NOFOLLOW_LINKS)) {
             if (in.readNBytes(tag, 0, tag.length) < tag.length) {
-                return Boolean.TRUE;
+                return Boolean.FALSE;
             }
         } catch (IOException | RuntimeException unreadable) {
             return null;
         }
         int sfnt = ((tag[0] & 0xFF) << 24) | ((tag[1] & 0xFF) << 16)
                 | ((tag[2] & 0xFF) << 8) | (tag[3] & 0xFF);
-        return sfnt == 0x00010000 || sfnt == 0x74727565 || sfnt == 0x74746366;
+        return sfnt == 0x00010000 || sfnt == 0x74727565;
     }
     public static boolean knownTrueType(Path file) {
         Revision current = file == null ? null : revisionOf(file);
@@ -317,38 +426,41 @@ public final class FontLibrary {
         }
         Boolean sniffed = readTrueTypeSniff(file);
         if (sniffed == null) {
-            return true;
+            return false;
         }
         boolean trueType = sniffed.booleanValue();
         rememberSniff(file, current, trueType);
         return trueType;
     }
-    private static void rememberSniff(Path file, Revision current, boolean trueType) {
-        synchronized (SNIFFS) {
-            if (SNIFFS.containsKey(file) || SNIFFS.size() < MAX_SNIFFS) {
-                SNIFFS.put(file, new Sniff(current, trueType));
-                return;
-            }
-            Iterator<Path> eldest = SNIFFS.keySet().iterator();
-            if (!eldest.hasNext()) {
-                return;
-            }
-            Path victim = eldest.next();
-            if (revisionOf(victim) == null) {
-                eldest.remove();
-                SNIFFS.put(file, new Sniff(current, trueType));
-                return;
-            }
-            Sniff live = SNIFFS.remove(victim);
-            if (live != null) {
-                SNIFFS.put(victim, live);
-            }
+    // Fills signature and size caches; call off render thread.
+    public static void warm(List<Face> faces) {
+        for (Face face : faces) {
+            knownTrueType(face.file());
+            face.autoSize();
         }
     }
-    private record Sniff(Revision revision, boolean trueType) {
+    private static void rememberSniff(Path file, Revision current, boolean trueType) {
+        synchronized (SNIFFS) {
+            if (!SNIFFS.containsKey(file) && SNIFFS.size() >= MAX_SNIFFS) {
+                SNIFFS.pollFirstEntry();
+            }
+            SNIFFS.put(file, new Sniff(current, trueType));
+        }
+    }
+    private static final class Sniff {
+        final Revision revision;
+        final boolean trueType;
+        Sniff(Revision revision, boolean trueType) {
+            this.revision = revision;
+            this.trueType = trueType;
+        }
+        Revision revision() { return revision; }
+        boolean trueType() { return trueType; }
     }
     private static final int MAX_SNIFFS = 512;
-    private static final Map<Path, Sniff> SNIFFS = new LinkedHashMap<>();
+    // Access order: the eldest entry is least recently used.
+    private static final LinkedHashMap<Path, Sniff> SNIFFS =
+            new LinkedHashMap<>(16, 0.75f, true);
     public static String definitionJson(String namespace, Face face, float size,
             float oversample, String fallback) {
         String reference = fallback == null || fallback.isBlank() ? "" : """

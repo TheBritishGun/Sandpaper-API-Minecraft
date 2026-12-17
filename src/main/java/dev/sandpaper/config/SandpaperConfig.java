@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.Reader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -15,32 +16,26 @@ import java.util.List;
 import java.util.Objects;
 public final class SandpaperConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    public static final String DEFAULT_TREATMENT = "aero";
-    public static final String LIQUID_TREATMENT = "liquid";
-    public static final String CLEAR_TREATMENT = "clear";
-    public static final List<String> TREATMENTS =
-            List.of(DEFAULT_TREATMENT, LIQUID_TREATMENT, CLEAR_TREATMENT);
-    public static final String DEFAULT_COLOUR = "default";
-    public static final List<String> COLOURS = List.of(DEFAULT_COLOUR, "blue", "red", "green",
-            "purple", "amber", "royal_purple", "pastel_pink", "custom");
     public static final String DEFAULT_FONT_ID = "";
+    public static final double DEFAULT_SANDING_BLOCK_X = 337.0;
+    public static final double DEFAULT_SANDING_BLOCK_Y = 344.0;
+    public static final double MIN_SANDING_BLOCK = -1000.0;
+    public static final double MAX_SANDING_BLOCK = 2200.0;
+    private static final int MAX_SANDING_TRAIL_LENGTH = 65_536;
     public static final FontScope DEFAULT_FONT_SCOPE = FontScope.LETTERING;
-    public int workerThreads = 0;
-    public int queueCapacity = 256;
-    public double renderShare = 1.0 / 3.0;
-    public double tickShare = 1.0 / 8.0;
-    public int floorMicros = 250;
-    public int renderCeilingMicros = 4_000;
-    public int tickCeilingMicros = 3_000;
-    public int applyPerTick = 8;
+    public transient int workerThreads = 0;
+    public transient int queueCapacity = 256;
+    public transient double renderShare = 1.0 / 3.0;
+    public transient double tickShare = 1.0 / 8.0;
+    public transient int floorMicros = 250;
+    public transient int renderCeilingMicros = 4_000;
+    public transient int tickCeilingMicros = 3_000;
+    public transient int applyPerTick = 256;
     public boolean debugReadout = false;
     public boolean verboseLogging = false;
-    public boolean sectionThemes = false;
-    public String treatment = DEFAULT_TREATMENT;
-    public String themeColour = DEFAULT_COLOUR;
-    public String themeCustom = "";
-    public String accentColour = DEFAULT_COLOUR;
-    public String accentCustom = "";
+    public double sandingBlockX = DEFAULT_SANDING_BLOCK_X;
+    public double sandingBlockY = DEFAULT_SANDING_BLOCK_Y;
+    public String sandingTrail = "";
     public String fontId = DEFAULT_FONT_ID;
     public FontScope fontScope = DEFAULT_FONT_SCOPE;
     public int fontSizePercent = 100;
@@ -49,9 +44,6 @@ public final class SandpaperConfig {
     public transient String unreadable;
     public static final int MAX_WORKER_THREADS = 32;
     public static final int MIN_WORKER_THREADS = 0;
-    public static boolean overrideCeilingReachesAutoPick(int maxWorkerThreads, int autoPickCap) {
-        return maxWorkerThreads >= autoPickCap;
-    }
     public static final int MIN_QUEUE = 16;
     public static final int MAX_QUEUE = 4096;
     public static final int MIN_FLOOR_MICROS = 50;
@@ -79,15 +71,6 @@ public final class SandpaperConfig {
         }
         return Math.clamp(value, MIN_FONT_OVERSAMPLE, MAX_FONT_OVERSAMPLE);
     }
-    public static String normaliseTreatment(String value) {
-        if (isLiquidTreatment(value)) {
-            return LIQUID_TREATMENT;
-        }
-        return value != null && TREATMENTS.contains(value) ? value : DEFAULT_TREATMENT;
-    }
-    public static String normaliseColour(String value) {
-        return value != null && COLOURS.contains(value) ? value : DEFAULT_COLOUR;
-    }
     public static String normaliseFontId(String value) {
         return value == null ? DEFAULT_FONT_ID : value;
     }
@@ -96,6 +79,9 @@ public final class SandpaperConfig {
     }
     public static int normaliseFontSizePercent(int value) {
         return Math.clamp(value, MIN_FONT_SIZE_PERCENT, MAX_FONT_SIZE_PERCENT);
+    }
+    private static double normaliseSandingBlock(double value, double fallback) {
+        return Double.isFinite(value) ? Math.clamp(value, MIN_SANDING_BLOCK, MAX_SANDING_BLOCK) : fallback;
     }
     public SandpaperConfig normalise() {
         workerThreads = Math.clamp(workerThreads, MIN_WORKER_THREADS, MAX_WORKER_THREADS);
@@ -112,21 +98,17 @@ public final class SandpaperConfig {
         renderCeilingMicros = clampCeiling(renderCeilingMicros);
         tickCeilingMicros = clampCeiling(tickCeilingMicros);
         applyPerTick = Math.clamp(applyPerTick, MIN_APPLY, MAX_APPLY);
-        treatment = normaliseTreatment(treatment);
-        themeColour = normaliseColour(themeColour);
-        accentColour = normaliseColour(accentColour);
         fontId = normaliseFontId(fontId);
         fontScope = normaliseFontScope(fontScope);
         fontSizePercent = normaliseFontSizePercent(fontSizePercent);
         fontOversample = normaliseFontOversample(fontOversample);
+        sandingBlockX = normaliseSandingBlock(sandingBlockX, DEFAULT_SANDING_BLOCK_X);
+        sandingBlockY = normaliseSandingBlock(sandingBlockY, DEFAULT_SANDING_BLOCK_Y);
+        if (sandingTrail == null || sandingTrail.length() > MAX_SANDING_TRAIL_LENGTH) {
+            sandingTrail = "";
+        }
         floorMicros = normalisedFloorMicros();
         return this;
-    }
-    public boolean liquidTreatment() {
-        return isLiquidTreatment(treatment);
-    }
-    private static boolean isLiquidTreatment(String value) {
-        return LIQUID_TREATMENT.equals(value);
     }
     public int normalisedFloorMicros() {
         return Math.min(floorMicros, Math.min(renderCeilingMicros, tickCeilingMicros));
@@ -151,12 +133,9 @@ public final class SandpaperConfig {
         this.applyPerTick = other.applyPerTick;
         this.debugReadout = other.debugReadout;
         this.verboseLogging = other.verboseLogging;
-        this.treatment = other.treatment;
-        this.sectionThemes = other.sectionThemes;
-        this.themeColour = other.themeColour;
-        this.themeCustom = other.themeCustom;
-        this.accentColour = other.accentColour;
-        this.accentCustom = other.accentCustom;
+        this.sandingBlockX = other.sandingBlockX;
+        this.sandingBlockY = other.sandingBlockY;
+        this.sandingTrail = other.sandingTrail;
         this.fontId = other.fontId;
         this.fontScope = other.fontScope;
         this.fontSizePercent = other.fontSizePercent;
@@ -200,13 +179,13 @@ public final class SandpaperConfig {
         int renderCeilingMicrosWas = renderCeilingMicros;
         int tickCeilingMicrosWas = tickCeilingMicros;
         int applyPerTickWas = applyPerTick;
-        String treatmentWas = treatment;
-        String themeColourWas = themeColour;
-        String accentColourWas = accentColour;
         String fontIdWas = fontId;
         FontScope fontScopeWas = fontScope;
         int fontSizePercentWas = fontSizePercent;
         float fontOversampleWas = fontOversample;
+        double sandingBlockXWas = sandingBlockX;
+        double sandingBlockYWas = sandingBlockY;
+        String sandingTrailWas = sandingTrail;
         normalise();
         List<String> changed = null;
         changed = note(changed, where, "workerThreads", workerThreadsWas, workerThreads);
@@ -219,13 +198,18 @@ public final class SandpaperConfig {
         changed = note(changed, where, "tickCeilingMicros", tickCeilingMicrosWas,
                 tickCeilingMicros);
         changed = note(changed, where, "applyPerTick", applyPerTickWas, applyPerTick);
-        changed = note(changed, where, "treatment", treatmentWas, treatment);
-        changed = note(changed, where, "themeColour", themeColourWas, themeColour);
-        changed = note(changed, where, "accentColour", accentColourWas, accentColour);
         changed = note(changed, where, "fontId", fontIdWas, fontId);
         changed = note(changed, where, "fontScope", fontScopeWas, fontScope);
         changed = note(changed, where, "fontSizePercent", fontSizePercentWas, fontSizePercent);
         changed = note(changed, where, "fontOversample", fontOversampleWas, fontOversample);
+        changed = note(changed, where, "sandingBlockX", sandingBlockXWas, sandingBlockX);
+        changed = note(changed, where, "sandingBlockY", sandingBlockYWas, sandingBlockY);
+        if (sandingTrailWas != null && sandingTrailWas.length() > MAX_SANDING_TRAIL_LENGTH) {
+            changed = append(changed, "sandingTrail exceeded " + MAX_SANDING_TRAIL_LENGTH
+                    + " characters" + where + " and was cleared");
+        } else {
+            changed = note(changed, where, "sandingTrail", sandingTrailWas, sandingTrail);
+        }
         return changed == null ? List.of() : List.copyOf(changed);
     }
     public static SandpaperConfig load(Path path) {
@@ -258,25 +242,48 @@ public final class SandpaperConfig {
                     + "); saving would delete whatever is in it. "
                     + "Move or fix it and restart to save.");
         }
-        Path parent = path.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
+        refuseSymbolicLink(path);
+        Path parent = path.toAbsolutePath().getParent();
+        if (parent == null) {
+            throw new IOException("Settings path has no parent: " + path);
         }
-        Path temp = path.resolveSibling(path.getFileName() + ".tmp");
-        try (Writer writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
-            GSON.toJson(this, writer);
-        }
+        Files.createDirectories(parent);
+        Path temp = Files.createTempFile(parent, ".sandpaper-", ".tmp");
+        Throwable failure = null;
         try {
-            Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException atomicUnsupported) {
-            Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
+            try (Writer writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                GSON.toJson(this, writer);
+            }
+            refuseSymbolicLink(path);
+            try {
+                Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                refuseSymbolicLink(path);
+                Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException | Error failed) {
+            failure = failed;
+            throw failed;
+        } finally {
+            if (failure != null) {
+                try {
+                    Files.deleteIfExists(temp);
+                } catch (IOException | RuntimeException cleanupFailed) {
+                    failure.addSuppressed(cleanupFailed);
+                }
+            }
+        }
+    }
+    private static void refuseSymbolicLink(Path path) throws IOException {
+        if (Files.isSymbolicLink(path)) {
+            throw new IOException("Settings path is a symbolic link: " + path);
         }
     }
     public static void warmSerializer() {
         try {
             GSON.toJson(new SandpaperConfig(), Writer.nullWriter());
         } catch (RuntimeException illGson) {
+            // Serializer warmup is best-effort; load and save handle errors explicitly.
         }
     }
 }

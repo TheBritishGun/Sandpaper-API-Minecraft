@@ -42,6 +42,10 @@ public final class SandpaperFonts {
         }
         return present;
     }
+    // Worker only: reads face metadata before a screen needs it.
+    public static void warm() {
+        FontLibrary.warm(fonts().faces());
+    }
     public static boolean usableFace(String id) {
         Face face = fonts().face(id);
         return face != null && FontLibrary.knownTrueType(face.file());

@@ -1,0 +1,13 @@
+package dev.sandpaper.nativecore;
+
+public class NativeLoadException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    public NativeLoadException(String message) {
+        super(message);
+    }
+
+    public NativeLoadException(String message, Throwable cause) {
+        super(message, cause);
+    }
+}

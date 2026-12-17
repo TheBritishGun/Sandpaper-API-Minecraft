@@ -4,6 +4,9 @@ import dev.sandpaper.Sandpaper;
 import dev.sandpaper.client.gui.options.Opt;
 import dev.sandpaper.client.gui.theme.ThemeGameSurface;
 import dev.sandpaper.client.gui.theme.ThemeMenuSession;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.UnaryOperator;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -23,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 public final class AeroConfigScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger(Sandpaper.MOD_ID);
+    private static final long DONE_SAVE_TIMEOUT_NS = 2_000_000_000L;
     private static final SystemToast.SystemToastId STAGE_FAILED_TOAST =
             new SystemToast.SystemToastId();
     private static final SystemToast.SystemToastId SETTINGS_NOT_SAVED_TOAST =
@@ -32,6 +36,9 @@ public final class AeroConfigScreen extends Screen {
     private final Screen parent;
     private final SettingsContributions contributions;
     private final UnaryOperator<Font> lettering;
+    private final Runnable onShown;
+    private final Runnable onHidden;
+    private final Runnable onRetired;
     private final AeroPainter painter;
     private AeroGameSurface surface;
     private ThemeMenuSession themeSession = null;
@@ -39,18 +46,48 @@ public final class AeroConfigScreen extends Screen {
     private Font lastPaintedFont;
     private Language lastLanguage;
     private boolean awaitingDoneSave;
+    private long doneSaveStarted;
     private Applied doneApplied;
     private boolean retired;
+    private boolean rebuilding;
+    private boolean resizing;
     public AeroConfigScreen(Screen parent, Component title, UnaryOperator<Font> lettering) {
-        this(parent, title, lettering, null);
+        this(parent, title, lettering, () -> { });
+    }
+    public AeroConfigScreen(Screen parent, Component title, UnaryOperator<Font> lettering,
+            Runnable onRetired) {
+        this(parent, title, lettering, () -> { }, () -> { }, onRetired);
+    }
+    public AeroConfigScreen(Screen parent, Component title, UnaryOperator<Font> lettering,
+            Runnable onShown, Runnable onHidden, Runnable onRetired) {
+        this(parent, title, lettering, null, onShown, onHidden, onRetired);
+    }
+    // Opens on the named mod's first page.
+    public static AeroConfigScreen forMod(Screen parent, Component title,
+            UnaryOperator<Font> lettering, String modId, String pageTitle) {
+        return new AeroConfigScreen(parent, title, lettering, null, () -> { }, () -> { },
+                () -> { }, modId, pageTitle);
     }
     private AeroConfigScreen(Screen parent, Component title, UnaryOperator<Font> lettering,
-            Identifier pageInView) {
+            Identifier pageInView, Runnable onShown, Runnable onHidden, Runnable onRetired) {
+        this(parent, title, lettering, pageInView, onShown, onHidden, onRetired, null, null);
+    }
+    private AeroConfigScreen(Screen parent, Component title, UnaryOperator<Font> lettering,
+            Identifier pageInView, Runnable onShown, Runnable onHidden, Runnable onRetired,
+            String jumpMod, String jumpTitle) {
         super(title);
         this.parent = parent;
         this.lettering = lettering;
-        this.contributions = SettingsContributions.gather();
-        this.painter = new AeroPainter(title.getString(), contributions.pages());
+        this.onShown = Objects.requireNonNull(onShown, "onShown");
+        this.onHidden = Objects.requireNonNull(onHidden, "onHidden");
+        this.onRetired = Objects.requireNonNull(onRetired, "onRetired");
+        this.contributions = SettingsContributions.gather(
+                parent instanceof AeroConfigScreen screen ? screen.contributions : null);
+        createThemeSession();
+        this.painter = new AeroPainter(title.getString(), contributions.pages(), themeSession);
+        this.painter.onApply(this::applyAndReport);
+        this.painter.onDone(this::applyAndClose);
+        this.painter.onCancel(this::onClose);
         if (pageInView != null) {
             for (int index = 0; index < contributions.contributed().size(); index++) {
                 if (pageInView.equals(contributions.contributed().get(index).id())) {
@@ -58,21 +95,36 @@ public final class AeroConfigScreen extends Screen {
                     break;
                 }
             }
-        }
-        this.painter.onApply(this::applyAndReport);
-        this.painter.onDone(this::applyAndClose);
-        if (AeroPainter.sectionThemesEnabled()) {
-            openThemeSession();
+        } else if (jumpMod != null || jumpTitle != null) {
+            List<String> modIds = new ArrayList<>();
+            for (SettingsContributions.Contributed one : contributions.contributed()) {
+                modIds.add(one.modId());
+            }
+            painter.restorePage(AeroPainter.jumpTarget(modIds, contributions.pages(), jumpMod,
+                    jumpTitle));
         }
         this.painter.onButton(Opt.Action::run);
         this.painter.onPress(this::playClick);
     }
     @Override
     protected void init() {
+        onShown.run();
         contributions.screenShown();
+        syncThemeSession();
+        if (!resizing) {
+            AeroGameSurface.forgetTextWidths();
+        }
         painter.layout(width, height);
-        AeroGameSurface.forgetTextWidths();
         painter.forgetFooterWrap();
+    }
+    @Override
+    public void resize(int width, int height) {
+        resizing = true;
+        try {
+            super.resize(width, height);
+        } finally {
+            resizing = false;
+        }
     }
     @Override
     public void extractBackground(GuiGraphicsExtractor gfx, int mouseX, int mouseY,
@@ -84,20 +136,17 @@ public final class AeroConfigScreen extends Screen {
         if (pollPendingDoneSave()) {
             return;
         }
+        updateSurface(gfx);
         syncThemeSession();
         Language language = Language.getInstance();
-        if (language != lastLanguage) {
+        if (language != lastLanguage || surface.font() != lastPaintedFont) {
             painter.refreshTitle(getTitle());
+            painter.forgetFooterWrap();
             painter.layout(width, height);
             lastLanguage = language;
+            lastPaintedFont = surface.font();
         } else {
             painter.layoutFrame(width, height);
-        }
-        surface = AeroGameSurface.of(surface, gfx, minecraft, lettering,
-                AeroTheme.needsBlurredBackdrop(AeroPainter.treatment()));
-        if (surface.font() != lastPaintedFont) {
-            painter.forgetFooterWrap();
-            lastPaintedFont = surface.font();
         }
         if (themeSession != null) {
             themeSurface.retarget(gfx, surface.font());
@@ -108,34 +157,42 @@ public final class AeroConfigScreen extends Screen {
             } finally {
                 themeSession.bindSurface(null);
             }
-        } else {
-            painter.paint(surface, mouseX, mouseY, System.nanoTime());
         }
         super.extractRenderState(gfx, mouseX, mouseY, partial);
     }
+    private void updateSurface(GuiGraphicsExtractor gfx) {
+        AeroGameSurface.refreshTextWidths(Language.getInstance());
+        surface = AeroGameSurface.of(surface, gfx, minecraft, lettering, false);
+        painter.layoutSurface(surface);
+    }
+
     private void syncThemeSession() {
-        if (!retired && AeroPainter.sectionThemesEnabled()) {
+        if (!retired) {
             if (themeSession == null) {
                 openThemeSession();
-            } else {
-                themeSession.refreshFallback(AeroPainter.treatment());
             }
         } else {
             closeThemeSession();
         }
     }
-    private void openThemeSession() {
-        themeSession = ThemeMenuSession.open(contributions.contributed(), AeroPainter.treatment());
+    private void createThemeSession() {
+        themeSession = ThemeMenuSession.open(contributions.contributed());
         themeSurface = new ThemeGameSurface();
+    }
+    private void openThemeSession() {
+        createThemeSession();
         painter.onCancel(this::onClose);
         painter.attachThemeSession(themeSession);
     }
     private void closeThemeSession() {
         if (themeSession != null) {
-            themeSession.close();
-            themeSession = null;
-            themeSurface = null;
-            painter.attachThemeSession(null);
+            try {
+                painter.attachThemeSession(null);
+            } finally {
+                themeSession.close();
+                themeSession = null;
+                themeSurface = null;
+            }
         }
     }
     public void rebuildKeepingEdits(Runnable between) {
@@ -159,7 +216,16 @@ public final class AeroConfigScreen extends Screen {
         if (between != null) {
             between.run();
         }
-        client().setScreenAndShow(new AeroConfigScreen(parent, getTitle(), lettering, pageInView));
+        AeroConfigScreen replacement = new AeroConfigScreen(parent, getTitle(), lettering, pageInView,
+                onShown, onHidden, onRetired);
+        onHidden.run();
+        rebuilding = true;
+        try {
+            client().setScreenAndShow(replacement);
+            retire(false);
+        } finally {
+            rebuilding = false;
+        }
     }
     private boolean stage() {
         painter.commitEditing();
@@ -183,14 +249,28 @@ public final class AeroConfigScreen extends Screen {
         }
         Applied applied = applyNow();
         if (Sandpaper.hasPendingBackgroundSave()) {
-            awaitingDoneSave = true;
             doneApplied = applied;
+            doneSaveStarted = System.nanoTime();
+            awaitingDoneSave = true;
             return;
         }
         finishDone(applied.staged(), applied.written(), applied.unreported());
     }
-    private record Applied(boolean staged, boolean written, boolean unreported,
-            SettingsContributions.SaveRound round) {
+    private static final class Applied {
+        final boolean staged;
+        final boolean written;
+        final boolean unreported;
+        final SettingsContributions.SaveRound round;
+        Applied(boolean staged, boolean written, boolean unreported, SettingsContributions.SaveRound round) {
+            this.staged = staged;
+            this.written = written;
+            this.unreported = unreported;
+            this.round = round;
+        }
+        boolean staged() { return staged; }
+        boolean written() { return written; }
+        boolean unreported() { return unreported; }
+        SettingsContributions.SaveRound round() { return round; }
     }
     private void finishDone(boolean staged, boolean written, boolean unreported) {
         if (staged && written) {
@@ -213,17 +293,36 @@ public final class AeroConfigScreen extends Screen {
         }
     }
     private boolean pollPendingDoneSave() {
-        if (!awaitingDoneSave || Sandpaper.hasPendingBackgroundSave()) {
+        if (!awaitingDoneSave) {
             return false;
         }
-        awaitingDoneSave = false;
-        boolean saved = Sandpaper.lastBackgroundSaveSucceeded();
-        boolean written = doneApplied.written() && saved;
-        boolean unreported = doneApplied.unreported() || (!saved
-                && !doneApplied.round().reportedSince());
-        finishDone(doneApplied.staged(), written, unreported);
-        return doneApplied.staged() && written;
+        boolean pending = Sandpaper.hasPendingBackgroundSave();
+        if (pending && System.nanoTime() - doneSaveStarted < DONE_SAVE_TIMEOUT_NS) {
+            return false;
+        }
+        Applied applied = clearDoneWait();
+        boolean saved = !pending && Sandpaper.lastBackgroundSaveSucceeded();
+        boolean written = applied.written() && saved;
+        boolean unreported = applied.unreported() || (!saved && !applied.round().reportedSince());
+        if (pending) {
+            LOGGER.warn("The settings save did not finish in time.");
+        }
+        finishDone(applied.staged(), written, unreported);
+        return applied.staged() && written;
     }
+
+    @Override
+    public void tick() {
+        pollPendingDoneSave();
+    }
+
+    private Applied clearDoneWait() {
+        awaitingDoneSave = false;
+        Applied applied = doneApplied;
+        doneApplied = null;
+        return applied;
+    }
+
     private void reportStageFailed() {
         SystemToast.addOrUpdate(client().gui.toastManager(), STAGE_FAILED_TOAST,
                 Component.translatableWithFallback("sandpaper.toast.stage_failed.title",
@@ -233,34 +332,45 @@ public final class AeroConfigScreen extends Screen {
     }
     @Override
     public void onClose() {
-        if (awaitingDoneSave) {
-            return;
+        if (!awaitingDoneSave) {
+            close();
         }
-        close();
     }
     private void close() {
-        retire();
+        retire(true);
         client().setScreenAndShow(parent);
     }
     @Override
     public void removed() {
         contributions.screenRemoved();
+        if (!retired && !rebuilding) {
+            onHidden.run();
+        }
         closeThemeSession();
-        if (client().gui.screen() == null) {
-            retire();
+        if (retired || rebuilding) {
             return;
         }
-        client().execute(() -> {
-            if (client().gui.screen() == parent) {
-                retire();
+        if (client().gui.screen() == null) {
+            retire(true);
+            return;
+        }
+        // The screen changes after removed returns.
+        client().schedule(() -> {
+            Screen current = client().gui.screen();
+            if (current == null || current == parent) {
+                retire(true);
             }
         });
     }
-    private void retire() {
-        if (!retired) {
-            retired = true;
-            closeThemeSession();
-            SettingsContributions.closed();
+    private void retire(boolean finish) {
+        if (retired) {
+            return;
+        }
+        retired = true;
+        contributions.screenClosed();
+        closeThemeSession();
+        if (finish) {
+            onRetired.run();
         }
     }
     private void reportRebuildRefused() {
@@ -291,7 +401,7 @@ public final class AeroConfigScreen extends Screen {
         if (awaitingDoneSave) {
             return true;
         }
-        if (painter.dragging()) {
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && painter.dragging()) {
             painter.drag((int) event.x(), (int) event.y());
             return true;
         }
@@ -302,7 +412,9 @@ public final class AeroConfigScreen extends Screen {
         if (awaitingDoneSave) {
             return true;
         }
-        painter.release();
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            painter.release();
+        }
         return super.mouseReleased(event);
     }
     @Override
@@ -320,18 +432,16 @@ public final class AeroConfigScreen extends Screen {
         if (awaitingDoneSave) {
             return true;
         }
-        if (painter.isThemePeek()) {
-            return true;
-        }
         return painter.codepointTyped(event.codepoint()) || super.charTyped(event);
     }
     @Override
     public boolean keyPressed(KeyEvent event) {
         if (awaitingDoneSave) {
+            if (event.key() == InputConstants.KEY_ESCAPE) {
+                clearDoneWait();
+                close();
+            }
             return true;
-        }
-        if (painter.isThemePeek()) {
-            return super.keyPressed(event);
         }
         if (event.isPaste()) {
             if (painter.pasteTarget()

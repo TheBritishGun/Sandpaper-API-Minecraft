@@ -6,8 +6,10 @@ import dev.sandpaper.api.settings.SettingsGroup;
 import dev.sandpaper.api.settings.SettingsPage;
 import dev.sandpaper.client.gui.options.Opt;
 import dev.sandpaper.client.gui.options.OptPage;
+import dev.sandpaper.core.FailureLimiter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -19,9 +21,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.entrypoint.EntrypointContainer;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
@@ -36,72 +40,98 @@ public final class SettingsContributions {
                             container -> Sandpaper.MOD_ID.equals(modIdOf(container)) ? 0 : 1)
                     .thenComparing(SettingsContributions::modIdOf);
     private static long gatherings;
+    private static long openSessions;
+    // Clock supplier for rate-limiting save failure reports.
+    private static volatile LongSupplier failureClock = System::nanoTime;
     private static final Map<EntrypointContainer<SettingsContributor>, String> MOD_IDS =
             new IdentityHashMap<>();
-    private static final ThreadLocal<SaveFailureReport> ownSaveFailureReport = new ThreadLocal<>();
+    private static final Map<EntrypointContainer<SettingsContributor>, String> MOD_NAMES =
+            new IdentityHashMap<>();
+    private static final ThreadLocal<AtomicLong> ownSaveFailureReport = new ThreadLocal<>();
     private static final AtomicLong ownSaveFailureReports = new AtomicLong();
     private final List<Contributed> contributed;
-    private final List<Saver> savers;
     private final Gathering gathering;
-    private List<SaveFailureReport> lastSaveReports = List.of();
+    private List<AtomicLong> lastSaveReports = List.of();
     private boolean saveFailureUnreported;
-    private SettingsContributions(List<Contributed> contributed, List<Saver> savers) {
-        this(contributed, savers, new Gathering());
+    private SettingsContributions(List<Contributed> contributed, List<?> ignored) {
+        this(contributed, new Gathering());
     }
-    private SettingsContributions(List<Contributed> contributed, List<Saver> savers,
-            Gathering gathering) {
+    private SettingsContributions(List<Contributed> contributed, Gathering gathering) {
         this.contributed = List.copyOf(contributed);
-        this.savers = List.copyOf(savers);
         this.gathering = gathering;
     }
     public record Contributed(String modId, Identifier id, OptPage page) {
     }
-    private record Saver(String modId, SettingsContributor contributor) {
-    }
-    private static final class SaveFailureReport {
-        private final AtomicLong reports = new AtomicLong();
-        private boolean reported() {
-            return reports.get() > 0;
-        }
-    }
     private static final class Gathering {
         private final List<Live> rows = new ArrayList<>();
+        private final Map<String, FailureLimiter> failures = new HashMap<>();
+        private final long generation = gatherings;
+        private long shownAtSession = openSessions;
+        private final boolean nested;
         private boolean away;
+        private boolean retired;
+
+        private Gathering() {
+            this(false);
+        }
+        private Gathering(boolean nested) {
+            this.nested = nested;
+        }
+        private boolean active() {
+            return !retired && generation == gatherings;
+        }
+        private void logLimited(String modId, String kind, String prefix, String suffix, Throwable broken) {
+            String key = modId + " settings " + kind;
+            long verdict = failures.computeIfAbsent(key, FailureLimiter::new).admit(failureClock.getAsLong());
+            if (verdict == 0L) {
+                if (broken != null) LOGGER.error(prefix + "{}" + suffix, modId, broken);
+                else LOGGER.error(prefix + "{}" + suffix, modId);
+            } else if (verdict > 0L) {
+                String lead = key + ": " + verdict + " more in the last 60 s; latest: " + prefix;
+                if (broken != null) LOGGER.error(lead + "{}" + suffix, modId, broken);
+                else LOGGER.error(lead + "{}" + suffix, modId);
+            }
+        }
+    }
+    private static final class Conditional {
+        final Opt row;
+        final BooleanSupplier rule;
+        Conditional(Opt row, BooleanSupplier rule) {
+            this.row = row;
+            this.rule = rule;
+        }
     }
     static final class SaveRound {
-        private final List<SaveFailureReport> made;
+        private final List<AtomicLong> made;
         private final long at;
-        private SaveRound(List<SaveFailureReport> made) {
+        private SaveRound(List<AtomicLong> made) {
             this.made = made;
             this.at = reports(made);
         }
         boolean reportedSince() {
             return reports(made) > at;
         }
-        private static long reports(List<SaveFailureReport> made) {
+        private static long reports(List<AtomicLong> made) {
             long total = 0;
-            for (SaveFailureReport one : made) {
-                total += one.reports.get();
+            for (AtomicLong one : made) {
+                total += one.get();
             }
             return total;
         }
     }
-    private record Conditional(Opt row, BooleanSupplier rule) {
-    }
     private static final class Live implements SettingsContributor.Rules {
         private static final int PASSES = 13;
         private final String modId;
+        private final SettingsContributor contributor;
         private final List<Conditional> conditional = new ArrayList<>();
         private final List<Opt.Value<?>> edits = new ArrayList<>();
         private final List<Runnable> following = new ArrayList<>();
-        private int followingRuleLimit;
         private int bound = PASSES;
         private int restageBound = 1;
         private boolean[] followerReported = {};
         private boolean[] ruleReported = {};
         private long revision;
         private final Thread built = Thread.currentThread();
-        private final long gathering = gatherings;
         private final Gathering mine;
         private boolean missed;
         private boolean sweeping;
@@ -109,11 +139,20 @@ public final class SettingsContributions {
         private int telling;
         private final AtomicBoolean toldOffThread = new AtomicBoolean();
         private Live(String modId) {
-            this(modId, new Gathering());
+            this(modId, new Gathering(), null);
         }
-        private Live(String modId, Gathering mine) {
+        private Live(String modId, Gathering mine, SettingsContributor contributor) {
             this.modId = modId;
             this.mine = mine;
+            this.contributor = contributor;
+        }
+        private void opened() {
+            try {
+                contributor.screenOpened(this);
+            } catch (Throwable broken) {
+                LOGGER.error("{} threw when given its own refresh callback. "
+                        + "A row it greys stays greyed until touched.", modId, broken);
+            }
         }
         private void drawnAgain() {
             if (missed) {
@@ -156,7 +195,7 @@ public final class SettingsContributions {
             refresh();
         }
         private boolean drawnNowOrHeldForLater() {
-            if (gathering != gatherings) {
+            if (!mine.active()) {
                 return false;
             }
             if (mine.away) {
@@ -176,7 +215,6 @@ public final class SettingsContributions {
         }
         private void follows(Runnable restage) {
             following.add(restage);
-            followingRuleLimit = conditional.size();
         }
         @SuppressWarnings({"unchecked", "rawtypes"})
         private void arm() {
@@ -197,6 +235,7 @@ public final class SettingsContributions {
             }
             sweeping = true;
             revision++;
+            Opt.touch();
             try {
                 int restages = 0;
                 int asks = 0;
@@ -251,8 +290,8 @@ public final class SettingsContributions {
                     }
                 }
                 if (unsettled || moved && asks >= bound) {
-                    LOGGER.error("{} did not settle after "
-                            + "{} passes.", modId, unsettled ? unsettledPasses : asks);
+                    int passes = unsettled ? unsettledPasses : asks;
+                    mine.logLimited(modId, "non-settling", "", " did not settle after " + passes + " passes.", null);
                 }
             } finally {
                 sweeping = false;
@@ -263,16 +302,7 @@ public final class SettingsContributions {
         }
         private void ask() {
             guard(conditional, ruleReported,
-                    one -> one.row().setAvailable(one.rule().getAsBoolean()),
-                    "whether the reader may change it");
-        }
-        private void ask(int rules) {
-            if (rules == conditional.size()) {
-                ask();
-                return;
-            }
-            guard(conditional.subList(0, rules), ruleReported,
-                    one -> one.row().setAvailable(one.rule().getAsBoolean()),
+                    one -> one.row.setAvailable(one.rule.getAsBoolean()),
                     "whether the reader may change it");
         }
         private <T> void guard(List<T> rows, boolean[] reported, Consumer<T> asked,
@@ -316,10 +346,8 @@ public final class SettingsContributions {
                 try {
                     action.run();
                 } catch (Throwable broken) {
-                    LOGGER.error("a settings button contributed by {} threw when it was "
-                            + "pressed. It threw partway through; "
-                            + "an earlier effect may still stand.",
-                            modId, broken);
+                    mine.logLimited(modId, "button", "a settings button contributed by ",
+                            " threw when it was pressed. It threw partway through; an earlier effect may still stand.", broken);
                 } finally {
                     telling--;
                 }
@@ -331,9 +359,17 @@ public final class SettingsContributions {
         gatherings++;
     }
     public static SettingsContributions gather() {
-        gatherings++;
+        return gather(null);
+    }
+    static SettingsContributions gather(SettingsContributions parent) {
+        openSessions++;
+        boolean nested = parent != null && parent.gathering.active();
+        if (!nested) {
+            gatherings++;
+        }
         MOD_IDS.clear();
-        Gathering made = new Gathering();
+        MOD_NAMES.clear();
+        Gathering made = new Gathering(nested);
         List<EntrypointContainer<SettingsContributor>> found;
         try {
             found = FabricLoader.getInstance().getEntrypointContainers(
@@ -354,19 +390,19 @@ public final class SettingsContributions {
         } catch (Throwable broken) {
             LOGGER.error("Sandpaper could not list settings contributors; "
                     + "no mod is to blame.", broken);
-            return new SettingsContributions(List.of(), List.of(), made);
+            return new SettingsContributions(List.of(), made);
         }
         List<Contributed> accepted = new ArrayList<>();
-        List<Saver> savers = new ArrayList<>();
         Set<Identifier> taken = new HashSet<>();
         for (EntrypointContainer<SettingsContributor> container : found) {
             String modId = modIdOf(container);
             List<Contributed> mine = new ArrayList<>();
             Set<Identifier> mineIds = new HashSet<>();
-            Live live = new Live(modId, made);
+            Live live;
             SettingsContributor contributor;
             try {
                 contributor = container.getEntrypoint();
+                live = new Live(modId, made, contributor);
                 List<SettingsPage> offered = contributor.pages();
                 if (offered == null) {
                     throw new NullPointerException("pages() returned null");
@@ -378,7 +414,8 @@ public final class SettingsContributions {
                                 + "namespace.", modId, page.id());
                         continue;
                     }
-                    mine.add(new Contributed(modId, page.id(), translate(page, live)));
+                    mine.add(new Contributed(modId, page.id(), translate(page, live)
+                            .owned(modNameOf(container, modId), tipKeyFor(page.id()))));
                 }
             } catch (Throwable broken) {
                 LOGGER.error("{} threw while contributing its settings pages; "
@@ -389,25 +426,33 @@ public final class SettingsContributions {
                 continue;
             }
             live.arm();
-            try {
-                contributor.screenOpened(live);
-            } catch (Throwable broken) {
-                LOGGER.error("{} threw when given its own refresh callback. "
-                        + "A row it greys stays greyed until touched.", modId, broken);
-            }
+            live.opened();
             taken.addAll(mineIds);
             accepted.addAll(mine);
             made.rows.add(live);
-            savers.add(new Saver(modId, contributor));
         }
-        return new SettingsContributions(accepted, savers, made);
+        return new SettingsContributions(accepted, made);
     }
     void screenRemoved() {
         gathering.away = true;
     }
+    void screenClosed() {
+        if (!gathering.nested && gathering.active()) {
+            closed();
+        }
+        gathering.retired = true;
+    }
     void screenShown() {
+        if (!gathering.active()) {
+            return;
+        }
         gathering.away = false;
+        boolean rebind = gathering.shownAtSession != openSessions;
+        gathering.shownAtSession = openSessions;
         for (Live live : gathering.rows) {
+            if (rebind) {
+                live.opened();
+            }
             live.drawnAgain();
         }
     }
@@ -430,10 +475,8 @@ public final class SettingsContributions {
                         option.apply();
                     } catch (Throwable broken) {
                         everythingStaged = false;
-                        LOGGER.error("a settings row contributed by {} threw while "
-                                + "handing its value back; the setting is not "
-                                + "staged.", one.modId(),
-                                broken);
+                        gathering.logLimited(one.modId(), "apply", "a settings row contributed by ",
+                                " threw while handing its value back; the setting is not staged.", broken);
                     }
                 }
             }
@@ -444,23 +487,23 @@ public final class SettingsContributions {
         Sandpaper.carryBackgroundSaveFailures(SettingsContributions::backToTheSaveThatStartedIt);
         boolean everythingSaved = true;
         boolean unreported = false;
-        List<SaveFailureReport> made = new ArrayList<>(savers.size());
-        for (Saver saver : savers) {
-            SaveFailureReport report = new SaveFailureReport();
+        List<AtomicLong> made = new ArrayList<>(gathering.rows.size());
+        for (Live saver : gathering.rows) {
+            AtomicLong report = new AtomicLong();
             made.add(report);
             ownSaveFailureReport.set(report);
             try {
-                if (!saver.contributor().save()) {
+                if (!saver.contributor.save()) {
                     everythingSaved = false;
-                    unreported |= !report.reported();
-                    LOGGER.error("{} could not write its settings. "
-                            + "They will not survive a restart.", saver.modId());
+                    unreported |= report.get() == 0L;
+                    gathering.logLimited(saver.modId, "save", "",
+                            " could not write its settings. They will not survive a restart.", null);
                 }
             } catch (Throwable broken) {
                 everythingSaved = false;
-                unreported |= !report.reported();
-                LOGGER.error("{} threw while writing its settings. "
-                        + "They will not survive a restart.", saver.modId(), broken);
+                unreported |= report.get() == 0L;
+                gathering.logLimited(saver.modId, "save", "",
+                        " threw while writing its settings. They will not survive a restart.", broken);
             } finally {
                 ownSaveFailureReport.remove();
             }
@@ -473,12 +516,12 @@ public final class SettingsContributions {
         return new SaveRound(lastSaveReports);
     }
     private static Runnable backToTheSaveThatStartedIt(Runnable onFailure) {
-        SaveFailureReport started = ownSaveFailureReport.get();
+        AtomicLong started = ownSaveFailureReport.get();
         if (started == null) {
             return onFailure;
         }
         return () -> {
-            SaveFailureReport had = ownSaveFailureReport.get();
+            AtomicLong had = ownSaveFailureReport.get();
             ownSaveFailureReport.set(started);
             try {
                 onFailure.run();
@@ -493,9 +536,9 @@ public final class SettingsContributions {
     }
     public static void reportedOwnSaveFailure() {
         ownSaveFailureReports.incrementAndGet();
-        SaveFailureReport report = ownSaveFailureReport.get();
+        AtomicLong report = ownSaveFailureReport.get();
         if (report != null) {
-            report.reports.incrementAndGet();
+            report.incrementAndGet();
         }
     }
     static long ownSaveFailureReports() {
@@ -514,10 +557,29 @@ public final class SettingsContributions {
     }
     private static String readModId(EntrypointContainer<SettingsContributor> container) {
         try {
-            return container.getProvider().getMetadata().getId();
+            var metadata = container.getProvider().getMetadata();
+            String id = metadata.getId();
+            try {
+                MOD_NAMES.put(container, metadata.getName());
+            } catch (Throwable unnamed) {
+                MOD_NAMES.remove(container);
+            }
+            return id;
         } catch (Throwable broken) {
             return UNNAMED;
         }
+    }
+    private static String modNameOf(EntrypointContainer<SettingsContributor> container,
+            String modId) {
+        String name = MOD_NAMES.get(container);
+        return name == null || name.isBlank() ? modId : name;
+    }
+    // Translation key format uses namespace.config.page.path.desc.
+    private static String tipKeyFor(Identifier id) {
+        String text = id.toString();
+        int colon = text.indexOf(':');
+        return colon < 0 ? null : text.substring(0, colon) + ".config.page."
+                + text.substring(colon + 1).replace('/', '.') + ".desc";
     }
     private static OptPage translate(SettingsPage page, Live live) {
         List<OptPage.Group> groups = new ArrayList<>(page.groups().size());
@@ -632,6 +694,7 @@ public final class SettingsContributions {
         private boolean told;
         private boolean cached;
         private long revision;
+        private Language language;
         private T previous;
         private String written;
         private DrawnAnswer(Function<T, Component> answer, String modId, String asked,
@@ -645,7 +708,8 @@ public final class SettingsContributions {
         @Override
         public String apply(T value) {
             long current = live.revision;
-            if (cached && revision == current && !live.sweeping
+            Language currentLanguage = Language.getInstance();
+            if (cached && revision == current && language == currentLanguage && !live.sweeping
                     && Objects.equals(previous, value)) {
                 return written;
             }
@@ -653,6 +717,7 @@ public final class SettingsContributions {
             previous = value;
             written = result;
             revision = current;
+            language = currentLanguage;
             cached = !live.sweeping && current == live.revision;
             return result;
         }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Populate libs/ with the Minecraft-side jars this tool can source.
 
-Does not fetch libs/junit-console.jar, fabric-api or modmenu; add those yourself.
+Does not fetch libs/junit-console.jar, a fabric-api jar, and modmenu (optional); add those yourself.
 Checks every jar against its publisher's digest.
 
 Usage:  python fetch_deps.py [--recheck]
@@ -13,8 +13,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIBS = os.path.join(ROOT, "libs")
 UA = {"User-Agent": "landnav-fetch-deps/1.0"}
 
-WANT = ("jspecify", "guava", "gson", "commons", "fastutil", "joml", "icu4j",
+_BASE_WANT = ("jspecify", "guava", "gson", "commons", "fastutil", "joml", "icu4j",
         "netty", "slf4j", "authlib", "brigadier", "datafixerupper", "logging")
+_mc_ver = ""
+if os.path.isfile(os.path.join(ROOT, "gradle.properties")):
+    for _ln in open(os.path.join(ROOT, "gradle.properties"), encoding="utf-8"):
+        if _ln.strip().startswith("minecraft_version="):
+            _mc_ver = _ln.split("=", 1)[1].strip()
+WANT = _BASE_WANT if _mc_ver.startswith("26.2") else (_BASE_WANT + ("jtracy",))
 
 
 

@@ -7,6 +7,9 @@ import hashlib
 import json
 import os
 import sys
+_pl_dir = os.path.dirname(os.path.abspath(__file__))
+if os.path.isfile(os.path.join(_pl_dir, 'port_layout.py')) and _pl_dir not in sys.path:
+    sys.path.insert(0, _pl_dir)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -29,17 +32,17 @@ def props(path):
     return out
 
 
+import port_layout as _pl
+
+
 def source_id(root=ROOT):
     """sha256 over Sandpaper's shipped sources: every path, then every byte."""
     h = hashlib.sha256()
     found = []
     for parts in DIGESTED:
-        base = os.path.join(root, *parts)
-        for d, _, fs in os.walk(base):
-            for f in fs:
-                full = os.path.join(d, f)
-                rel = os.path.relpath(full, root).replace(chr(92), chr(47))
-                found.append((rel, full))
+        prefix = "/".join(parts) + "/"
+        for rel, full in _pl.merged_files(root, *parts):
+            found.append((prefix + rel, full))
     if not found:
         raise SystemExit("no Sandpaper sources under %s; check the path" % root)
     for rel, full in sorted(found):

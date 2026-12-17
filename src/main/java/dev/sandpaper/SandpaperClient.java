@@ -1,8 +1,14 @@
 package dev.sandpaper;
+import com.mojang.blaze3d.platform.Monitor;
 import com.mojang.blaze3d.platform.VideoMode;
 import com.mojang.blaze3d.platform.Window;
-import dev.sandpaper.client.SandpaperConfigScreen;
+import com.mojang.blaze3d.systems.RenderSystem;
 import dev.sandpaper.client.SandpaperKeys;
+import dev.sandpaper.client.font.SandpaperFonts;
+import dev.sandpaper.client.gui.theme.SpecialWorkbench;
+import dev.sandpaper.client.vk.LiveBridge;
+import dev.sandpaper.client.vk.VkBridgeInstall;
+import dev.sandpaper.client.vk.port263.PearlFramePort;
 import dev.sandpaper.config.SandpaperConfig;
 import dev.sandpaper.core.FrameBudget;
 import dev.sandpaper.core.Handle;
@@ -16,85 +22,97 @@ import dev.sandpaper.core.WorkPool;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
-import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
-import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 public final class SandpaperClient implements ClientModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger(Sandpaper.MOD_ID);
     private static final String BUILD_RECORD = "/sandpaper-build.json";
     private static final int BUILD_RECORD_BYTES = 1024;
-    private static final int APPLIES_PER_SLICE = 2;
+    private static final int APPLIES_PER_SLICE = 4;
     private static final int REFRESH_RATE_POLL_FRAMES = 300;
-    private static final int RENDER_LANE_SILENT_TICKS = 40;
+    private static final int RENDER_CORE_SAMPLE_FRAMES = 60;
+    private static volatile SandpaperClient frameClient;
     private final Scheduler scheduler = Sandpaper.scheduler();
     private WorkPool workPool;
     private Handle applyResults;
     private FrameBudget renderBudget;
     private FrameBudget tickBudget;
+    // Menu pump runs unless the property turns it off.
     private static final boolean MENU_PUMP_ENABLED =
             !"off".equals(System.getProperty("sandpaper.menuPump", ""));
     private final FrameBudget menuFrames = new FrameBudget(MenuFrame.TARGET_NANOS, 1.0, 0L, 0L);
-    private long lastMenuPumpNanos = MenuFrame.NO_PUMP_YET;
     private long tickStartNanos;
     private long tickPumpNanos;
-    private boolean renderLanePumpedSinceLastTick;
-    private int renderLaneQuietTicks;
-    private boolean renderLaneSilenceReported;
-    private int refreshRateHz;
     private int framesSinceRefreshRatePoll = REFRESH_RATE_POLL_FRAMES;
+    private int framesSinceCoreSample = RENDER_CORE_SAMPLE_FRAMES;
     private int lastFramerateLimit = -1;
     private int lastRefreshRate = -1;
     private boolean lastVsync;
-    private double lastRenderShare = -1.0;
-    private int lastRenderCeiling = -1;
-    private int lastRenderFloor = -1;
+    private long applyTick;
     private static final SandpaperConfig SCHEDULING = new SandpaperConfig().normalise();
-    private double lastTickShare = -1.0;
-    private int lastTickCeiling = -1;
-    private int lastTickFloor = -1;
+    static SandpaperConfig scheduling() {
+        return SCHEDULING;
+    }
+    private long nextApplyTick() {
+        // Stops at the last safe tick id.
+        if (applyTick < Long.MAX_VALUE - 1L) {
+            applyTick++;
+        }
+        return applyTick;
+    }
     @Override
     public void onInitializeClient() {
         LOGGER.info("Sandpaper is up: {}.",
                 buildIdentity());
+        // Installs the Vulkan bridge once, on the render thread.
+        if (RenderSystem.isOnRenderThread()) {
+            VkBridgeInstall.install(new LiveBridge(PearlFramePort.INSTANCE));
+        }
         Sandpaper.loadConfig(FabricLoader.getInstance().getConfigDir().resolve("sandpaper.json"));
-        SandpaperConfigScreen.applyColours(Sandpaper.config());
         RenderCoreGuard.install(RenderCoreGuard.forThisMachine(message -> LOGGER.warn(message)));
-        SandpaperConfig config = SCHEDULING;
+        SandpaperConfig config = scheduling();
         workPool = config.workerThreads > 0
                 ? new WorkPool(config.workerThreads, config.queueCapacity)
                 : new WorkPool(WorkPool.defaultThreads(), config.queueCapacity);
         tickBudget = tickBudgetFor(config);
-        lastTickShare = config.tickShare;
-        lastTickCeiling = config.tickCeilingMicros;
-        lastTickFloor = config.floorMicros;
         renderBudget = budgetFor(0, 0, 0, config);
         Sandpaper.install(workPool);
+        Sandpaper.warmInBackground(workPool, SandpaperFonts::warm);
         SandpaperKeys.register();
-        applyResults = scheduler.register(
+        // Pauses itself when there is nothing to apply.
+        applyResults = registerDrain(scheduler,
                 JobSpec.everyPump(Lane.TICK)
                         .withPriority(Priority.HIGH)
                         .neverDrop()
                         .withLabel("sandpaper-apply-results"),
-                tick -> {
-                    long deadline = System.nanoTime() + tick.remainingNanos();
-                    int appliesLeft = SCHEDULING.applyPerTick;
+                remaining -> {
+                    long deadline = System.nanoTime() + remaining;
+                    long tickId = nextApplyTick();
+                    int appliesLeft = scheduling().applyPerTick;
                     do {
                         int slice = Math.min(APPLIES_PER_SLICE, appliesLeft);
-                        appliesLeft -= slice;
-                        workPool.drainCompleted(slice);
-                    } while (appliesLeft > 0 && System.nanoTime() - deadline < 0L);
+                        int drained = workPool.drainCompleted(slice, tickId);
+                        if (drained == 0) {
+                            break;
+                        }
+                        appliesLeft -= drained;
+                    } while (appliesLeft > 0 && workPool.hasPending() && System.nanoTime() - deadline < 0L);
+                    while (appliesLeft > 0 && workPool.hasPendingDrops() && System.nanoTime() - deadline < 0L) {
+                        int slice = Math.min(APPLIES_PER_SLICE, appliesLeft);
+                        int drainedDrops = workPool.drainDropped(slice);
+                        if (drainedDrops == 0) {
+                            break;
+                        }
+                        appliesLeft -= drainedDrops;
+                    }
                     if (!workPool.hasPending()) {
                         applyResults.setPaused(true);
                         if (workPool.hasPending()) {
@@ -103,15 +121,44 @@ public final class SandpaperClient implements ClientModInitializer {
                     }
                 });
         workPool.wakeOnResult(this::resumeApplyResults);
+        // Opted-in results drain on RENDER; tick keeps the rest.
+        workPool.applyOnRenderBudgeted("sandpaper-render");
+        var renderDrain = workPool.applyOnRenderBudgeted(SpecialWorkbench.SANDED_OWNER);
+        registerDrain(scheduler,
+                JobSpec.everyPump(Lane.RENDER)
+                        .withPriority(Priority.HIGH)
+                        .neverDrop()
+                        .withLabel("sandpaper-apply-results-render"),
+                renderDrain);
         ClientTickEvents.START_CLIENT_TICK.register(this::onStartTick);
         ClientTickEvents.END_CLIENT_TICK.register(this::onEndTick);
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> workPool.close());
-        HudElementRegistry.addFirst(
-                Identifier.fromNamespaceAndPath(Sandpaper.MOD_ID, "pump"),
-                this::onFrame);
-        ScreenEvents.AFTER_INIT.register((client, screen, width, height) ->
-                ScreenEvents.afterExtract(screen).register(this::onMenuFrame));
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            frameClient = null;
+            drainShutdownWork();
+            SpecialWorkbench.flushPendingLive();
+            try {
+                Sandpaper.flushBackgroundSave();
+            } finally {
+                try {
+                    // One 1000 ms bound: close waits once, then interrupts.
+                    workPool.close();
+                    drainShutdownWork();
+                } finally {
+                    Sandpaper.flushBackgroundSave();
+                }
+            }
+        });
         SandpaperDebugHud.register(scheduler, workPool, this);
+        frameClient = this;
+    }
+    static Handle registerDrain(Scheduler scheduler, JobSpec spec, LongConsumer drain) {
+        return scheduler.registerValues(spec, (since, pumps, catchUp, remaining, runs) -> drain.accept(remaining));
+    }
+
+    private void drainShutdownWork() {
+        for (int i = 0; i < 64 && workPool.hasPending(); i++) {
+            workPool.drainCompleted(Integer.MAX_VALUE);
+        }
     }
     private void resumeApplyResults() {
         if (applyResults.isPaused()) {
@@ -122,90 +169,75 @@ public final class SandpaperClient implements ClientModInitializer {
         tickStartNanos = System.nanoTime();
     }
     private void onEndTick(Minecraft client) {
-        retargetTickIfSettingsChanged();
         long tickEndNanos = System.nanoTime();
         if (tickStartNanos != 0L) {
             tickBudget.sample(tickEndNanos - tickStartNanos + tickPumpNanos);
         }
         scheduler.pump(Lane.TICK, tickBudget.budgetNanos());
         tickPumpNanos = System.nanoTime() - tickEndNanos;
-        if (client.level != null) {
-            if (renderLanePumpedSinceLastTick) {
-                renderLaneQuietTicks = 0;
-                renderLaneSilenceReported = false;
-            } else if (renderLaneQuietTicks < RENDER_LANE_SILENT_TICKS) {
-                renderLaneQuietTicks++;
-            }
-            renderLanePumpedSinceLastTick = false;
-            if (shouldReportRenderSilence(renderLaneQuietTicks, RENDER_LANE_SILENT_TICKS,
-                    renderLaneSilenceReported)) {
-                renderLaneSilenceReported = true;
-                LOGGER.error("Sandpaper's RENDER lane has not pumped for {} ticks (about {} s). "
-                        + "Likely cause: HUD hidden (F1).",
-                        renderLaneQuietTicks, renderLaneQuietTicks / 20.0);
-            }
+        Sandpaper.retryBackgroundSave();
+    }
+    public static void onRenderedFrame(Minecraft client) {
+        SandpaperClient ready = frameClient;
+        if (ready != null) {
+            ready.onFrame(client);
+        }
+    }
+    private void onFrame(Minecraft client) {
+        sampleRenderCoreIfDue();
+        boolean worldLoaded = client.level != null;
+        if (!worldLoaded && !MenuFrame.shouldPump(worldLoaded, MENU_PUMP_ENABLED)) {
+            return;
+        }
+        long budget;
+        if (worldLoaded) {
+            retargetIfFramerateChanged(client);
+            renderBudget.sample(client.getFrameTimeNs());
+            budget = renderBudget.budgetNanos();
         } else {
-            renderLaneQuietTicks = 0;
-            renderLanePumpedSinceLastTick = false;
-            renderLaneSilenceReported = false;
+            budget = menuBudgetNanos(client.getFrameTimeNs());
         }
+        scheduler.pump(Lane.RENDER, budget);
     }
-    private static boolean shouldReportRenderSilence(int quietTicks, int bound,
-            boolean alreadyReported) {
-        return !alreadyReported && quietTicks >= bound;
-    }
-    private void onFrame(GuiGraphicsExtractor gfx, DeltaTracker delta) {
-        Minecraft client = Minecraft.getInstance();
-        retargetIfFramerateChanged(client);
+    private void sampleRenderCoreIfDue() {
+        if (framesSinceCoreSample < RENDER_CORE_SAMPLE_FRAMES) {
+            framesSinceCoreSample++;
+            return;
+        }
+        framesSinceCoreSample = 0;
         RenderCoreGuard.sample();
-        renderBudget.sample(client.getFrameTimeNs());
-        scheduler.pump(Lane.RENDER, renderBudget.budgetNanos());
-        renderLanePumpedSinceLastTick = true;
     }
-    private void onMenuFrame(Screen screen, GuiGraphicsExtractor gfx, int mouseX, int mouseY, float delta) {
-        Minecraft client = Minecraft.getInstance();
-        if (!MenuFrame.shouldPump(client.level != null, MENU_PUMP_ENABLED)) {
-            return;
-        }
-        if (!MenuFrame.isNewFrame(System.nanoTime(), lastMenuPumpNanos)) {
-            return;
-        }
-        try {
-            RenderCoreGuard.sample();
-            menuFrames.sample(client.getFrameTimeNs());
-            SandpaperConfig config = SCHEDULING;
-            long floor = config.floorNanos();
-            long ceiling = Math.max(floor, config.renderCeilingNanos());
-            scheduler.pump(Lane.RENDER, MenuFrame.budgetNanos(menuFrames.smoothedFrameNanos(),
-                    config.renderShare, floor, ceiling));
-        } finally {
-            lastMenuPumpNanos = System.nanoTime();
-        }
+    private long menuBudgetNanos(long frameNanos) {
+        menuFrames.sample(frameNanos);
+        SandpaperConfig config = scheduling();
+        long floor = config.floorNanos();
+        long ceiling = Math.max(floor, config.renderCeilingNanos());
+        return MenuFrame.budgetNanos(menuFrames.smoothedFrameNanos(), config.renderShare, floor, ceiling);
     }
     private void retargetIfFramerateChanged(Minecraft client) {
+        if (framesSinceRefreshRatePoll < REFRESH_RATE_POLL_FRAMES) {
+            framesSinceRefreshRatePoll++;
+            return;
+        }
         Window window = client.getWindow();
         if (client.options == null || window == null) {
             return;
         }
-        if (++framesSinceRefreshRatePoll >= REFRESH_RATE_POLL_FRAMES) {
-            framesSinceRefreshRatePoll = 0;
-            refreshRateHz = refreshRateOf(window.getActiveVideoMode());
+        framesSinceRefreshRatePoll = 1;
+        VideoMode mode = window.getActiveVideoMode();
+        if (mode == null) {
+            Monitor monitor = window.findBestMonitor();
+            mode = monitor == null ? null : monitor.currentMode();
         }
+        int refreshRateHz = refreshRateOf(mode);
         int limit = client.options.framerateLimit().get();
         boolean vsync = client.options.enableVsync().get();
-        SandpaperConfig config = SCHEDULING;
-        if (limit != lastFramerateLimit || refreshRateHz != lastRefreshRate
-                || vsync != lastVsync || config.renderShare != lastRenderShare
-                || config.renderCeilingMicros != lastRenderCeiling
-                || config.floorMicros != lastRenderFloor) {
+        if (limit != lastFramerateLimit || refreshRateHz != lastRefreshRate || vsync != lastVsync) {
             lastFramerateLimit = limit;
             lastRefreshRate = refreshRateHz;
             lastVsync = vsync;
-            lastRenderShare = config.renderShare;
-            lastRenderCeiling = config.renderCeilingMicros;
             renderBudget = budgetFor(pacedFramerate(limit, vsync, refreshRateHz),
-                    limit, refreshRateHz, config);
-            lastRenderFloor = config.floorMicros;
+                    limit, refreshRateHz, scheduling());
         }
     }
     private static boolean isRealCap(int limit, int cutoff) {
@@ -217,6 +249,7 @@ public final class SandpaperClient implements ClientModInitializer {
         }
         return Math.round(mode.getRefreshRate());
     }
+    // Paced framerate from limit, vsync and refresh.
     private static int pacedFramerate(int limit, boolean vsync, int refreshRateHz) {
         if (refreshRateHz <= 0) {
             return limit;
@@ -227,6 +260,7 @@ public final class SandpaperClient implements ClientModInitializer {
         }
         return vsync ? Math.min(limit, refreshRateHz) : limit;
     }
+    // Never throws; the result is for printing, not parsing.
     private static String buildIdentity() {
         try (InputStream in = SandpaperClient.class.getResourceAsStream(BUILD_RECORD)) {
             if (in == null) {
@@ -242,20 +276,8 @@ public final class SandpaperClient implements ClientModInitializer {
                     + unreadable;
         }
     }
-    private void retargetTickIfSettingsChanged() {
-        SandpaperConfig config = SCHEDULING;
-        if (config.tickShare != lastTickShare
-                || config.tickCeilingMicros != lastTickCeiling
-                || config.floorMicros != lastTickFloor) {
-            lastTickShare = config.tickShare;
-            lastTickCeiling = config.tickCeilingMicros;
-            tickBudget = tickBudgetFor(config);
-            lastTickFloor = config.floorMicros;
-        }
-    }
     private static FrameBudget budgetFor(int pacedLimit, int limit, int refreshRateHz,
             SandpaperConfig config) {
-        config.floorMicros = config.normalisedFloorMicros();
         boolean capped = isRealCap(limit, Options.UNLIMITED_FRAMERATE_CUTOFF);
         long target;
         if (capped) {
@@ -269,7 +291,6 @@ public final class SandpaperClient implements ClientModInitializer {
         return new FrameBudget(target, config.renderShare, config.floorNanos(), ceiling);
     }
     private static FrameBudget tickBudgetFor(SandpaperConfig config) {
-        config.floorMicros = config.normalisedFloorMicros();
         long ceiling = Math.max(config.floorNanos(), config.tickCeilingNanos());
         return new FrameBudget(50_000_000L, config.tickShare, config.floorNanos(), ceiling);
     }

@@ -2,20 +2,16 @@ package dev.sandpaper.client.gui.theme;
 
 public final class MenuScrollPhysics {
 
-    private static final int SAVED_VIEW_CAPACITY = 32;
     private static final double SCROLL_EASE_RATE = 13.5;
     private static final double WHEEL_STEP_PX = 24.0;
     private static final double SNAP_EPSILON = 0.05;
     private static final double MAX_DT = 0.1;
     private static final double JUMP_DURATION_SECONDS = 0.32;
     private static final double JUMP_EASE_RANGE = -Math.expm1(-JUMP_DURATION_SECONDS * SCROLL_EASE_RATE);
-    private static final double HALF = 0.5;
-    private static final double SMOOTHSTEP_FACTOR = 3.0;
-    private static final double SMOOTHSTEP_SCALE = 2.0;
+    private static final double MAX_SPAN_PROGRESS = 1.25;
+    private static final double VISIBLE_ABOVE_TOP = 0.25;
+    private static final double VISIBLE_BELOW_BOTTOM = 1.25;
 
-    private final String[] viewKeys = new String[SAVED_VIEW_CAPACITY];
-    private final double[] viewScroll = new double[SAVED_VIEW_CAPACITY];
-    private int nextViewSlot = 0;
     private double maxScrollPx = 0.0;
     private double targetScrollPx = 0.0;
     private double displayScrollPx = 0.0;
@@ -28,6 +24,10 @@ public final class MenuScrollPhysics {
 
     public double targetScrollPx() {
         return targetScrollPx;
+    }
+
+    public double maxScrollPx() {
+        return maxScrollPx;
     }
 
     public void configureBounds(double maxScroll) {
@@ -62,22 +62,6 @@ public final class MenuScrollPhysics {
         jumpElapsedSeconds = JUMP_DURATION_SECONDS;
     }
 
-    // Each view and filter has its own key.
-    public void saveViewScroll(String viewKey) {
-        int slot = findViewSlot(viewKey);
-        if (slot < 0) {
-            slot = nextViewSlot;
-            viewKeys[slot] = viewKey;
-            nextViewSlot = (slot + 1) % SAVED_VIEW_CAPACITY;
-        }
-        viewScroll[slot] = displayScrollPx;
-    }
-
-    public void restoreViewScroll(String viewKey) {
-        int slot = findViewSlot(viewKey);
-        snapTo(slot < 0 ? 0.0 : viewScroll[slot]);
-    }
-
     public void step(double dtSeconds) {
         if (!Double.isFinite(dtSeconds) || dtSeconds <= 0.0) {
             return;
@@ -85,6 +69,9 @@ public final class MenuScrollPhysics {
         double dt = Math.min(dtSeconds, MAX_DT);
         if (jumpElapsedSeconds < JUMP_DURATION_SECONDS) {
             stepJump(dt);
+        } else if (displayScrollPx == targetScrollPx) {
+            // At rest the ease moves nothing and snaps nothing.
+            return;
         } else {
             double delta = targetScrollPx - displayScrollPx;
             double fraction = -Math.expm1(-dt * SCROLL_EASE_RATE);
@@ -96,29 +83,32 @@ public final class MenuScrollPhysics {
         }
     }
 
-    public double heroAnchorY(double crownBaseY, double spanStartPx, double scrollLiftFactor) {
-        double crown = Double.isFinite(crownBaseY) ? crownBaseY : 0.0;
-        double scrollLift = (displayScrollPx - nonNegativeFinite(spanStartPx)) * nonNegativeFinite(scrollLiftFactor);
-        return Math.clamp(crown - scrollLift, -Double.MAX_VALUE, Double.MAX_VALUE);
-    }
-
-    public static float heroEdgeFade(double anchorY, double screenHeight, double fadeMarginPx) {
-        if (!isHeroVisible(anchorY, screenHeight, fadeMarginPx)) {
-            return 0.0F;
+    public static float heroScrollOffsetY(double displayScrollPx, double spanStartPx, double spanEndPx,
+            double previousSpanStartPx, double screenHeight) {
+        double height = nonNegativeFinite(screenHeight);
+        double scroll = nonNegativeFinite(displayScrollPx);
+        double start = nonNegativeFinite(spanStartPx);
+        double spanHeight = Math.max(1.0, nonNegativeFinite(spanEndPx) - start);
+        double offset;
+        if (scroll >= start) {
+            offset = -Math.clamp((scroll - start) / spanHeight, 0.0, MAX_SPAN_PROGRESS) * height;
+        } else {
+            double enterSpan = Double.isFinite(previousSpanStartPx)
+                    ? Math.max(1.0, start - nonNegativeFinite(previousSpanStartPx)) : spanHeight;
+            offset = Math.clamp((start - scroll) / enterSpan, 0.0, MAX_SPAN_PROGRESS) * height;
         }
-        double margin = nonNegativeFinite(fadeMarginPx);
-        double edgeDistance = Math.min(anchorY, screenHeight - anchorY);
-        double fraction = margin > 0.0 ? HALF + HALF * Math.clamp(edgeDistance / margin, -1.0, 1.0) : 1.0;
-        return (float) (fraction * fraction * (SMOOTHSTEP_FACTOR - SMOOTHSTEP_SCALE * fraction));
+        return (float) offset + 0.0F;
     }
 
-    public static boolean isHeroVisible(double anchorY, double screenHeight, double marginPx) {
-        if (!Double.isFinite(anchorY) || !Double.isFinite(screenHeight) || screenHeight <= 0.0) {
+    public static boolean isHeroVisible(double anchorY, double scrollOffsetY, double screenHeight) {
+        if (!Double.isFinite(anchorY) || !Double.isFinite(scrollOffsetY) || !Double.isFinite(screenHeight)
+                || screenHeight <= 0.0) {
             return false;
         }
-        double margin = nonNegativeFinite(marginPx);
-        return margin > 0.0 ? anchorY > -margin && anchorY - screenHeight < margin
-                : anchorY >= 0.0 && anchorY <= screenHeight;
+        boolean canvasOnScreen = Math.abs(scrollOffsetY) < screenHeight;
+        boolean anchorNear = anchorY >= -VISIBLE_ABOVE_TOP * screenHeight
+                && anchorY <= VISIBLE_BELOW_BOTTOM * screenHeight;
+        return canvasOnScreen || anchorNear;
     }
 
     private void stepJump(double dt) {
@@ -128,18 +118,6 @@ public final class MenuScrollPhysics {
         if (jumpElapsedSeconds >= JUMP_DURATION_SECONDS) {
             displayScrollPx = targetScrollPx;
         }
-    }
-
-    private int findViewSlot(String viewKey) {
-        int match = -1;
-        int slot = 0;
-        while (slot < SAVED_VIEW_CAPACITY && match < 0) {
-            if (viewKey.equals(viewKeys[slot])) {
-                match = slot;
-            }
-            slot++;
-        }
-        return match;
     }
 
     private double boundScroll(double scrollPx) {

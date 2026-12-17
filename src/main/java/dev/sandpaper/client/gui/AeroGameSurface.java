@@ -34,17 +34,6 @@ public final class AeroGameSurface implements AeroSurface.Backdrop {
         this.font = font;
         this.blurAllowed = blurAllowed;
     }
-    public static AeroGameSurface of(GuiGraphicsExtractor gfx, Minecraft client) {
-        return of(gfx, client, UnaryOperator.identity());
-    }
-    public static AeroGameSurface of(GuiGraphicsExtractor gfx, Minecraft client,
-                                     UnaryOperator<Font> lettering) {
-        return of(null, gfx, client, lettering);
-    }
-    static AeroGameSurface of(AeroGameSurface surface, GuiGraphicsExtractor gfx, Minecraft client,
-                              UnaryOperator<Font> lettering) {
-        return of(surface, gfx, client, lettering, false);
-    }
     static AeroGameSurface of(AeroGameSurface surface, GuiGraphicsExtractor gfx, Minecraft client,
                               UnaryOperator<Font> lettering, boolean alwaysBlur) {
         Font supplied = client == null ? null : client.font;
@@ -81,6 +70,7 @@ public final class AeroGameSurface implements AeroSurface.Backdrop {
             gfx.text(font, text, x, y, argb, shadow);
         }
     }
+    private static Object textWidthGeneration;
     private static final int TEXT_WIDTH_CACHE_LIMIT = 256;
     private static final int TEXT_WIDTH_FONT_CACHE_LIMIT = 64;
     private static final LinkedHashMap<Font, LinkedHashMap<String, Integer>> TEXT_WIDTH_CACHE =
@@ -102,6 +92,12 @@ public final class AeroGameSurface implements AeroSurface.Backdrop {
             cached.put(text, width);
         }
         return width;
+    }
+    static void refreshTextWidths(Object generation) {
+        if (generation != textWidthGeneration) {
+            forgetTextWidths();
+            textWidthGeneration = generation;
+        }
     }
     static void forgetTextWidths() {
         TEXT_WIDTH_CACHE.clear();
