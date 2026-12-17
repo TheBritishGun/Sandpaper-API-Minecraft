@@ -3,15 +3,26 @@ import dev.sandpaper.core.CoreLog;
 import dev.sandpaper.font.FontLibrary;
 import dev.sandpaper.font.FontLibrary.Face;
 import dev.sandpaper.font.FontLibrary.Snapshot;
+import dev.sandpaper.font.FontSafetyGate;
+import dev.sandpaper.font.FontSafetyGate.Policy;
+import dev.sandpaper.font.FontSafetyGate.Result;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -24,11 +35,13 @@ public final class FontPicker {
     private static final String POINTERS = "org.lwjgl.PointerBuffer";
     private static final List<String> PATTERNS = FontLibrary.FONT_FILE_PATTERNS;
     private static final String DESCRIPTION = FontLibrary.FONT_FILE_DESCRIPTION;
+    private static final Set<OpenOption> READ_NO_LINKS =
+            Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
     // Guards against a second dialog opening at once.
     private static final AtomicBoolean OPEN = new AtomicBoolean();
     private FontPicker() {
     }
-    // Whether the dialog can open.
+    // Whether the dialog library is present.
     public static boolean available() {
         return dialogs() != null;
     }
@@ -48,6 +61,8 @@ public final class FontPicker {
         Thread worker = new Thread(() -> {
             try {
                 run(library, fontAdded, installed);
+            } catch (RuntimeException e) {
+                System.err.println(CoreLog.STANDARD_ERROR_PREFIX + "font picker failed: " + e);
             } finally {
                 OPEN.set(false);
             }
@@ -67,7 +82,13 @@ public final class FontPicker {
         if (chosen == null || chosen.isBlank()) {
             return;
         }
-        Path source = Path.of(chosen.trim());
+        Path source;
+        try {
+            source = Path.of(chosen.trim());
+        } catch (InvalidPathException e) {
+            System.err.println(CoreLog.STANDARD_ERROR_PREFIX + "invalid font path: " + e);
+            return;
+        }
         if (!isFont(source)) {
             System.err.println(CoreLog.STANDARD_ERROR_PREFIX + "not a font file: " + source);
             return;
@@ -95,11 +116,18 @@ public final class FontPicker {
         if (client == null) {
             return;
         }
-        refreshAndFind(library, fontAdded, copied, client, client::reloadResourcePacks, installed);
+        try {
+            refreshAndFind(library, fontAdded, copied, client, client::reloadResourcePacks, installed);
+        } catch (RuntimeException e) {
+            System.err.println(CoreLog.STANDARD_ERROR_PREFIX
+                    + "could not refresh fonts after copying " + copied + ": " + e);
+        }
     }
     private static boolean holdsATag(Path file) throws IOException {
+        requireRegularFile(file);
         byte[] tag = new byte[4];
-        try (var in = Files.newInputStream(file)) {
+        try (SeekableByteChannel channel = Files.newByteChannel(file, READ_NO_LINKS);
+                InputStream in = Channels.newInputStream(channel)) {
             return in.readNBytes(tag, 0, tag.length) == tag.length;
         }
     }
@@ -147,6 +175,7 @@ public final class FontPicker {
             try {
                 closing.close();
             } catch (Exception ignored) {
+                // Releases LWJGL MemoryStack allocations on best effort.
             }
         }
     }
@@ -155,20 +184,29 @@ public final class FontPicker {
         return name != null && FontLibrary.isFontFile(name.toString());
     }
     static Path copyIn(Path folder, Path source) throws IOException {
+        requireRegularFile(source);
         Files.createDirectories(folder);
         String name = source.getFileName().toString();
         Path destination = folder.resolve(name);
-        if (Files.exists(destination)) {
-            if (sameFile(source, destination)) {
-                Files.copy(source, destination, StandardCopyOption.REPLACE_EXISTING);
-                return destination;
-            }
+        boolean taken = Files.exists(destination, LinkOption.NOFOLLOW_LINKS);
+        if (taken && sameFile(source, destination)) {
+            return destination;
+        }
+        byte[] face = readBounded(source);
+        Result checked = FontSafetyGate.check(face, Policy.STRIP_ALL_BYTECODE);
+        byte[] sanitized = checked.sanitized();
+        if (!checked.allowed() || sanitized == null) {
+            throw new IOException("not a safe TrueType font (" + checked.verdict() + ": "
+                    + checked.detail() + ")");
+        }
+        if (taken) {
             destination = free(folder, name);
         }
         try {
-            Files.copy(source, destination);
-        } catch (FileAlreadyExistsException taken) {
-            throw taken;
+            Files.write(destination, sanitized, StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE);
+        } catch (FileAlreadyExistsException alreadyThere) {
+            throw alreadyThere;
         } catch (IOException | RuntimeException failed) {
             try {
                 Files.deleteIfExists(destination);
@@ -178,6 +216,26 @@ public final class FontPicker {
             throw failed;
         }
         return destination;
+    }
+    // Throws when the file holds more than FontSafetyGate.maxFileBytes().
+    private static byte[] readBounded(Path source) throws IOException {
+        requireRegularFile(source);
+        int cap = FontSafetyGate.maxFileBytes();
+        try (SeekableByteChannel channel = Files.newByteChannel(source, READ_NO_LINKS);
+                InputStream in = Channels.newInputStream(channel)) {
+            byte[] bytes = in.readNBytes(cap + 1);
+            if (bytes.length > cap) {
+                throw new IOException("font file exceeds " + cap + " bytes");
+            }
+            return bytes;
+        }
+    }
+    private static void requireRegularFile(Path file) throws IOException {
+        BasicFileAttributes own = Files.readAttributes(file, BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS);
+        if (own.isSymbolicLink() || own.isOther() || !own.isRegularFile()) {
+            throw new IOException("font file is not a regular file");
+        }
     }
     private static boolean sameFile(Path a, Path b) {
         try {
@@ -192,7 +250,7 @@ public final class FontPicker {
         String extension = dot <= 0 ? "" : name.substring(dot);
         for (int n = 2; n < 1000; n++) {
             Path candidate = folder.resolve(stem + "-" + n + extension);
-            if (!Files.exists(candidate)) {
+            if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
                 return candidate;
             }
         }
@@ -210,6 +268,7 @@ public final class FontPicker {
             }
         }
         String id = found;
+        FontLibrary.warm(snapshot.faces());
         client.execute(() -> {
             boolean arrived = library.adopt(snapshot);
             if (fontAdded != null) {
@@ -218,7 +277,7 @@ public final class FontPicker {
             if (arrived) {
                 reload.run();
             }
-            if (id != null) {
+            if (id != null && installed != null) {
                 installed.accept(id);
             }
         });

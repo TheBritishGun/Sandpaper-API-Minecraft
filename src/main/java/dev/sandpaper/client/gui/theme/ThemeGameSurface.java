@@ -2,12 +2,14 @@ package dev.sandpaper.client.gui.theme;
 
 import dev.sandpaper.api.theme.ThemeSurface;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.renderer.RenderPipelines;
-import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.locale.Language;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.ResourceManager;
 
@@ -15,22 +17,41 @@ public final class ThemeGameSurface implements ThemeSurface {
 
     private static final int NO_FONT_LINE_HEIGHT = 9;
 
+    private static final Set<Identifier> DYNAMIC_TEXTURES = new HashSet<>();
+    private static int dynamicTextureRevision;
     private final Map<Identifier, Boolean> availableTextures = new HashMap<>();
+    private int seenDynamicTextureRevision;
+    private Language language;
     private GuiGraphicsExtractor gfx = null;
     private Font font = null;
     private ResourceManager resources = null;
-    private Minecraft client = null;
     private int clipDepth = 0;
 
     public void retarget(GuiGraphicsExtractor gfx, Font font) {
         this.gfx = gfx;
         this.font = font;
         clipDepth = 0;
-        client = Minecraft.getInstance();
-        ResourceManager currentResources = client == null ? null : client.getResourceManager();
-        if (resources != currentResources) {
+        Minecraft client = Minecraft.getInstance();
+        retargetResources(client == null ? null : client.getResourceManager(), Language.getInstance());
+    }
+
+    void retargetResources(ResourceManager currentResources, Language currentLanguage) {
+        if (resources != currentResources || language != currentLanguage) {
             availableTextures.clear();
             resources = currentResources;
+            language = currentLanguage;
+        }
+    }
+
+    static void dynamicTextureRegistered(Identifier texture) {
+        if (DYNAMIC_TEXTURES.add(texture)) {
+            dynamicTextureRevision++;
+        }
+    }
+
+    static void dynamicTextureReleased(Identifier texture) {
+        if (DYNAMIC_TEXTURES.remove(texture)) {
+            dynamicTextureRevision++;
         }
     }
 
@@ -114,6 +135,44 @@ public final class ThemeGameSurface implements ThemeSurface {
     }
 
     @Override
+    public boolean blitRotatedBatch(Identifier tex, float[] xs, float[] ys, int count, int drawW,
+            int drawH, float radians, int texW, int texH, int tintArgb) {
+        if (gfx == null || tex == null || xs == null || ys == null || count <= 0
+                || xs.length < count || ys.length < count || drawW <= 0 || drawH <= 0
+                || texW <= 0 || texH <= 0 || !Float.isFinite(radians)) {
+            return false;
+        }
+        if (!textureAvailable(tex)) {
+            return false;
+        }
+        boolean any = false;
+        for (int index = 0; index < count; index++) {
+            boolean quad = false;
+            float centerX = xs[index];
+            float centerY = ys[index];
+            if (Float.isFinite(centerX) && Float.isFinite(centerY)) {
+                try {
+                    var pose = gfx.pose();
+                    pose.pushMatrix();
+                    try {
+                        pose.translate(centerX, centerY);
+                        pose.rotate(radians);
+                        gfx.blit(RenderPipelines.GUI_TEXTURED, tex, -drawW / 2, -drawH / 2, 0.0F,
+                                0.0F, drawW, drawH, texW, texH, texW, texH, tintArgb);
+                    } finally {
+                        pose.popMatrix();
+                    }
+                    quad = true;
+                } catch (RuntimeException refused) {
+                    quad = false;
+                }
+            }
+            any |= quad;
+        }
+        return any;
+    }
+
+    @Override
     public void clip(int x0, int y0, int x1, int y1) {
         if (gfx != null) {
             gfx.enableScissor(x0, y0, Math.max(x0, x1), Math.max(y0, y1));
@@ -139,16 +198,17 @@ public final class ThemeGameSurface implements ThemeSurface {
         return gfx == null ? 0 : gfx.guiHeight();
     }
 
-    private boolean textureAvailable(Identifier texture) {
-        Boolean cached = availableTextures.get(texture);
-        boolean available;
-        if (cached != null) {
-            available = Boolean.TRUE.equals(cached);
-        } else {
-            available = resources != null && resources.getResource(texture).isPresent();
-            availableTextures.put(texture, available ? Boolean.TRUE : Boolean.FALSE);
+    boolean textureAvailable(Identifier texture) {
+        if (seenDynamicTextureRevision != dynamicTextureRevision) {
+            availableTextures.clear();
+            seenDynamicTextureRevision = dynamicTextureRevision;
         }
-        return available || (client != null
-                && client.getTextureManager().getTexture(texture) instanceof DynamicTexture);
+        Boolean cached = availableTextures.get(texture);
+        if (cached == null) {
+            cached = DYNAMIC_TEXTURES.contains(texture)
+                    || (resources != null && resources.getResource(texture).isPresent());
+            availableTextures.put(texture, cached);
+        }
+        return cached.booleanValue();
     }
 }

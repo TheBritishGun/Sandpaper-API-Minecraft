@@ -1,77 +1,129 @@
 package dev.sandpaper.core;
-import java.util.List;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
-import java.util.Queue;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.RejectedExecutionHandler;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 public final class WorkPool implements AutoCloseable {
     public static final long SHUTDOWN_GRACE_MILLIS = 1_000L;
+    // Ask workers to stop at half the standard grace.
+    private static final long ASK_STOP_NANOS = (SHUTDOWN_GRACE_MILLIS / 2L) * 1_000_000L;
     private static final int MAX_SKIPPED_POLLS_PER_DRAIN = 64;
-    private static final class Task<T> implements Runnable {
+    private static final String DEFAULT_THREAD_PREFIX = "sandpaper-worker-";
+    private static final LongSupplier SYSTEM_CLOCK = System::nanoTime;
+    private static final int RENDER_SLICE = 4;
+    private static final int MAX_RENDER_RESULTS = 64;
+    private static final int STATE_BITS = 2;
+    private static final long STATE_MASK = 0x3L;
+    private static final int GENERATION_BITS = 31;
+    private static final long GENERATION_MASK = (1L << GENERATION_BITS) - 1L;
+
+    private static final int ADMITTED = 0;
+    private static final int REFUSED_STOPPED = 1;
+    private static final int REFUSED_FULL = 2;
+    private static final int REFUSED_START_FAILED = 3;
+    private static final int REFUSED_START_REENTRY = 4;
+
+    private static final class Task<T> implements WorkPoolPriorityQueue.Entry {
         private static final int QUEUED = 0;
         private static final int RUNNING = 1;
         private static final int FINISHED = 2;
         private static final int DONE = 3;
-        @SuppressWarnings("rawtypes")
-        private static final AtomicIntegerFieldUpdater<Task> STATE =
-                AtomicIntegerFieldUpdater.newUpdater(Task.class, "state");
         private final WorkPool pool;
         private final Owner owner;
         private final Receipt receipt;
-        private long generation;
-        private long ownerGeneration;
+        // Header: state 2 bits, two 31-bit generations above.
+        private volatile long header;
+        private static final VarHandle HEADER;
+        static {
+            try {
+                HEADER = MethodHandles.lookup().findVarHandle(Task.class, "header", long.class);
+            } catch (ReflectiveOperationException error) {
+                throw new ExceptionInInitializerError(error);
+            }
+        }
         private Consumer<T> apply;
         private Supplier<T> compute;
         private Runnable onDrop;
         private Consumer<T> onComputedDrop;
         private T value;
-        private boolean refused;
-        private volatile int state;
-        private int stampMicros;
-        private volatile boolean inExecutor;
+        private long stampNanos;
+        private boolean timed;
+        private volatile boolean inSubmit;
+        private Priority priority;
+        private volatile boolean inCompleted;
+        private long landedTick;
+        private Task<?> nextSwept;
         Task(WorkPool pool, Owner owner, Receipt receipt, long generation,
              long ownerGeneration, Supplier<T> compute, Consumer<T> apply,
-             Runnable onDrop, Consumer<T> onComputedDrop, int stampMicros) {
+             Runnable onDrop, Consumer<T> onComputedDrop, Priority priority, long stampNanos, boolean timed) {
             this.pool = pool;
             this.owner = owner;
             this.receipt = receipt;
-            load(generation, ownerGeneration, compute, apply, onDrop, onComputedDrop, stampMicros);
+            load(generation, ownerGeneration, compute, apply, onDrop, onComputedDrop,
+                    priority, stampNanos, timed);
         }
         void load(long generation, long ownerGeneration, Supplier<T> compute, Consumer<T> apply,
-                  Runnable onDrop, Consumer<T> onComputedDrop, int stampMicros) {
-            this.generation = generation;
-            this.ownerGeneration = ownerGeneration;
+                  Runnable onDrop, Consumer<T> onComputedDrop, Priority priority, long stampNanos, boolean timed) {
             this.compute = compute;
             this.apply = apply;
             this.onDrop = onDrop;
             this.onComputedDrop = onComputedDrop;
-            this.stampMicros = stampMicros;
+            this.stampNanos = stampNanos;
+            this.timed = timed;
+            this.priority = priority;
             value = null;
-            refused = false;
-            inExecutor = true;
-            state = QUEUED;
+            inSubmit = true;
+            inCompleted = false;
+            nextSwept = null;
+            header = pack(QUEUED, generation, ownerGeneration);
+        }
+        private static long pack(int state, long generation, long ownerGeneration) {
+            return (state & STATE_MASK)
+                    | ((generation & GENERATION_MASK) << STATE_BITS)
+                    | ((ownerGeneration & GENERATION_MASK) << (STATE_BITS + GENERATION_BITS));
+        }
+        long generation() {
+            return (header >>> STATE_BITS) & GENERATION_MASK;
+        }
+        long ownerGeneration() {
+            return (header >>> (STATE_BITS + GENERATION_BITS)) & GENERATION_MASK;
+        }
+        boolean proceed(int from, int to) {
+            long seen = header;
+            if ((seen & STATE_MASK) != from) {
+                return false;
+            }
+            return HEADER.compareAndSet(this, seen, (seen & ~STATE_MASK) | to);
+        }
+        boolean claim(int from) {
+            return proceed(from, DONE);
+        }
+        boolean claimFinished() {
+            if (!claim(FINISHED)) {
+                return false;
+            }
+            pool.ready.decrementAndGet();
+            return true;
+        }
+        @Override
+        public Priority priority() {
+            return priority;
         }
         Owner owner() {
             return owner;
         }
         Receipt receipt() {
             return receipt;
-        }
-        boolean claim(int from) {
-            return STATE.compareAndSet(this, from, DONE);
         }
         void release() {
             value = null;
@@ -93,21 +145,27 @@ public final class WorkPool implements AutoCloseable {
                 return false;
             }
             onDrop = callback;
-            pool.droppedCallbacks.add(this);
+            pool.droppedRing.offer(this);
+            pool.droppedPending.incrementAndGet();
             return true;
         }
         void droppedWithValue() {
+            if (queueDroppedWithValue()) {
+                pool.wake();
+            }
+        }
+        boolean queueDroppedWithValue() {
             Consumer<T> callback = onComputedDrop;
             if (callback == null) {
-                dropped();
-                return;
+                return queueDropped();
             }
             T result = value;
             release();
             value = result;
             onComputedDrop = callback;
-            pool.droppedCallbacks.add(this);
-            pool.wake();
+            pool.droppedRing.offer(this);
+            pool.droppedPending.incrementAndGet();
+            return true;
         }
         void runDrop() {
             try {
@@ -117,111 +175,138 @@ public final class WorkPool implements AutoCloseable {
                     onComputedDrop.accept(value);
                 }
             } finally {
-                release();
-                endReceipt();
+                finish();
             }
         }
-        void endUnrun(boolean executorLetGo) {
+        void finish() {
+            boolean reserved = onDrop != null || onComputedDrop != null;
             release();
-            if (executorLetGo) {
-                inExecutor = false;
-            }
             endReceipt();
+            if (reserved) {
+                pool.callbackTasks.decrementAndGet();
+            }
+        }
+        void endUnrun() {
+            finish();
         }
         void endReceipt() {
             if (receipt != null) {
-                receipt.ended = true;
+                receipt.state = Receipt.ENDED;
             }
+        }
+        boolean stale() {
+            return generation() != pool.epoch.get() || ownerGeneration() != owner.generation.get();
         }
         @Override
         public void run() {
-            if (!STATE.compareAndSet(this, QUEUED, RUNNING)) {
-                inExecutor = false;
+            if (!proceed(QUEUED, RUNNING)) {
                 return;
             }
-            int enteredMicros = micros(pool.clock.getAsLong());
-            pool.queueWaitMicros.addAndGet(span(enteredMicros - stampMicros));
+            if (stale() || pool.stopping) {
+                proceed(RUNNING, DONE);
+                markDroppedUnrun(this);
+                pool.cancelledBeforeRunning.incrementAndGet();
+                pool.discarded.incrementAndGet();
+                dropped();
+                return;
+            }
+            timed = timed && pool.isTimingEnabled();
+            long enteredNanos = timed ? pool.clock.getAsLong() : 0L;
+            if (timed) {
+                pool.queueWaitMicros.addAndGet(elapsedMicros(enteredNanos - stampNanos));
+            }
             Throwable crash = null;
+            Thread thread = Thread.currentThread();
+            WorkPoolWorkerThread worker =
+                    !owner.name().isEmpty() && thread instanceof WorkPoolWorkerThread running ? running : null;
+            if (worker != null) {
+                worker.begin(owner.name());
+            }
+            boolean warmup = apply == WARMUP;
             try {
-                RenderCoreGuard.beforeTask();
                 value = compute.get();
             } catch (Throwable crashed) {
                 crash = crashed;
             } finally {
+                if (worker != null) {
+                    worker.end();
+                }
                 compute = null;
-                int doneMicros = micros(pool.clock.getAsLong());
-                pool.computeMicros.addAndGet(span(doneMicros - enteredMicros));
-                stampMicros = doneMicros;
+                if (timed) {
+                    stampNanos = pool.clock.getAsLong();
+                    pool.computeMicros.addAndGet(elapsedMicros(stampNanos - enteredNanos));
+                }
             }
             pool.finished.incrementAndGet();
             if (crash != null) {
                 pool.failed.incrementAndGet();
-                STATE.set(this, DONE);
+                proceed(RUNNING, DONE);
                 if (receipt != null) {
                     receipt.crashed = true;
                 }
                 dropped();
-                CoreLog.error("Work pool task failed; its result is dropped", crash);
-                inExecutor = false;
+                pool.reportComputeFailure(owner, crash);
                 return;
             }
-            if (pool.epoch.get() != generation
-                    || owner.generation.get() != ownerGeneration) {
-                STATE.set(this, DONE);
+            if (stale()) {
+                proceed(RUNNING, DONE);
                 pool.discarded.incrementAndGet();
                 droppedWithValue();
-                inExecutor = false;
+                return;
+            }
+            if (warmup) {
+                proceed(RUNNING, DONE);
+                finish();
                 return;
             }
             if (!pool.reserveApplySlot()) {
-                STATE.set(this, DONE);
+                proceed(RUNNING, DONE);
                 pool.discarded.incrementAndGet();
                 pool.reportOverflowOnce();
                 droppedWithValue();
-                inExecutor = false;
                 return;
             }
-            if (pool.epoch.get() != generation
-                    || owner.generation.get() != ownerGeneration) {
-                STATE.set(this, DONE);
+            if (stale()) {
+                proceed(RUNNING, DONE);
                 pool.awaiting.decrementAndGet();
                 pool.discarded.incrementAndGet();
                 droppedWithValue();
-                inExecutor = false;
                 return;
             }
-            STATE.set(this, FINISHED);
-            pool.completed.add(this);
-            if (pool.epoch.get() != generation) {
-                if (claim(FINISHED)) {
-                    droppedWithValue();
+            inCompleted = true;
+            proceed(RUNNING, FINISHED);
+            pool.ready.incrementAndGet();
+            pool.offerResult(this);
+            if (stale()) {
+                if (claimFinished()) {
+                    pool.removeResult(this);
+                    inCompleted = false;
                     pool.awaiting.decrementAndGet();
                     pool.discarded.incrementAndGet();
+                    droppedWithValue();
                 }
-                inExecutor = false;
                 return;
             }
-            inExecutor = false;
             pool.wake();
         }
         void apply() {
             apply.accept(value);
         }
     }
-    private static final class MarkRefused implements RejectedExecutionHandler {
-        private static final ThreadPoolExecutor.AbortPolicy ABORT =
-                new ThreadPoolExecutor.AbortPolicy();
-        @Override
-        public void rejectedExecution(Runnable task, ThreadPoolExecutor pool) {
-            if (task instanceof Task<?> refused) {
-                refused.refused = true;
-                return;
-            }
-            ABORT.rejectedExecution(task, pool);
-        }
-    }
     public static final class Receipt {
-        private final AtomicBoolean spent = new AtomicBoolean();
+        private static final int IDLE = 0;
+        private static final int ACTIVE = 1;
+        private static final int ENDED = 2;
+        private static final int REARMING = 3;
+        private static final VarHandle STATE;
+        static {
+            try {
+                STATE = MethodHandles.lookup().findVarHandle(Receipt.class, "state", int.class);
+            } catch (ReflectiveOperationException error) {
+                throw new ExceptionInInitializerError(error);
+            }
+        }
+        private volatile int state = IDLE;
         private volatile Task<?> task;
         private volatile boolean droppedUnrun;
         public boolean isDroppedUnrun() {
@@ -231,100 +316,304 @@ public final class WorkPool implements AutoCloseable {
         public boolean isCrashed() {
             return crashed;
         }
-        private volatile boolean ended;
         public boolean isEnded() {
-            return ended;
+            return state == ENDED;
         }
         public void rearm() {
-            if (spent.get() && !ended) {
+            if (state == IDLE) {
+                return;
+            }
+            if (!STATE.compareAndSet(this, ENDED, REARMING)) {
                 throw new IllegalStateException("this WorkPool.Receipt's last submission has"
                         + " not ended."
                         + " Rearm once isEnded() is true, or make a new Receipt.");
             }
             droppedUnrun = false;
             crashed = false;
-            ended = false;
-            spent.set(false);
+            state = IDLE;
         }
     }
-    private final ThreadPoolExecutor executor;
     private final LongSupplier clock;
-    private final Queue<Task<?>> completed = new ConcurrentLinkedQueue<>();
-    private final Queue<Task<?>> droppedCallbacks = new ConcurrentLinkedQueue<>();
+    private final WorkPoolWorkerThread.Factory workers;
+    private volatile boolean timingEnabled;
+    private final int threads;
+    private final WorkPoolPriorityQueue queue;
+    private final TaskRing completed;
+    private final TaskRing renderCompleted;
+    private final java.util.Set<String> renderOwners =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final AtomicLong tickPumps = new AtomicLong();
+    private final Object pumpLock = new Object();
+    private long pumpedTick = Long.MIN_VALUE;
+    private final TaskRing droppedRing;
+    private final AtomicBoolean draining = new AtomicBoolean();
     private final int completedCapacity;
+    private final int callbackCapacity;
+    private final AtomicInteger callbackTasks = new PaddedInteger();
+    private final AtomicInteger droppedPending = new AtomicInteger();
     private final int queueCapacity;
-    private final AtomicInteger awaiting = new AtomicInteger();
+    private final AtomicInteger awaiting = new PaddedInteger();
+    private final AtomicInteger ready = new PaddedInteger();
+    private final AtomicInteger singleItemTurn = new AtomicInteger();
+    private final AtomicInteger completionReaders = new AtomicInteger();
+    private final AtomicInteger completionSweeps = new AtomicInteger();
     private final AtomicBoolean overflowReported = new AtomicBoolean();
-    private final AtomicBoolean applyFailureReported = new AtomicBoolean();
     private final AtomicBoolean submitRefusalReported = new AtomicBoolean();
     private final AtomicReference<Thread> drainer = new AtomicReference<>();
     private final AtomicBoolean offThreadDrainReported = new AtomicBoolean();
-    private volatile Runnable onResult;
+    private final AtomicReference<Runnable> onResult = new AtomicReference<>();
     private final AtomicBoolean secondWakeHookReported = new AtomicBoolean();
     private final AtomicBoolean wakeHookFailureReported = new AtomicBoolean();
-    private final AtomicLong cancelledBeforeRunning = new AtomicLong();
+    private final AtomicLong cancelledBeforeRunning = new PaddedLong();
     private final AtomicLong epoch = new AtomicLong();
+    private final Thread[] workerThreads;
+    private final AtomicInteger liveWorkers = new AtomicInteger();
+    private final AtomicInteger peakWorkers = new AtomicInteger();
+    // Serializes queue admission, worker demand, and shutdown.
+    private final ReentrantLock stopLock = new ReentrantLock();
+    private final ThreadLocal<Boolean> constructingWorker = new ThreadLocal<>();
+    private int workerCount;
+    private int busyWorkers;
+    private boolean startFailureReported;
+    private volatile boolean stopping;
     private static final class Owner {
         private final String name;
         private final AtomicLong generation = new AtomicLong();
+        private final FailureLimiter computeFailures;
+        private final FailureLimiter applyFailures;
+        private final FailureLimiter dropFailures;
+        private final AtomicInteger completionSweeps = new AtomicInteger();
+        private int admissions;
+        private volatile boolean admitted;
         Owner(String name) {
             this.name = name;
+            String suffix = logSuffix();
+            this.computeFailures = new FailureLimiter("work pool compute" + suffix);
+            this.applyFailures = new FailureLimiter("work pool apply" + suffix);
+            this.dropFailures = new FailureLimiter("work pool drop" + suffix);
         }
         String name() {
             return name;
         }
+        String logSuffix() {
+            return name.isEmpty() ? "" : " (owner: " + name + ")";
+        }
     }
-    private static final class ClaimQueued implements Predicate<Runnable> {
+    private static final class CancelQueued implements Predicate<Runnable> {
         private final Owner only;
-        private int claimed;
+        private final long cutoff;
+        private Task<?> chain;
         private boolean queuedCallback;
-        ClaimQueued(Owner only) {
+        CancelQueued(Owner only, long cutoff) {
             this.only = only;
+            this.cutoff = cutoff;
         }
         @Override
         public boolean test(Runnable queued) {
-            if (queued instanceof Task<?> owned && (only == null || owned.owner() == only)
-                    && owned.claim(Task.QUEUED)) {
-                markDroppedUnrun(queued);
-                owned.inExecutor = false;
-                if (owned.queueDropped()) {
+            if (!(queued instanceof Task<?> owned)) {
+                return false;
+            }
+            if (only != null && owned.owner() != only) {
+                return false;
+            }
+            boolean before = only == null ? owned.generation() != cutoff : owned.ownerGeneration() != cutoff;
+            if (!before || !owned.claim(Task.QUEUED)) {
+                return false;
+            }
+            owned.nextSwept = chain;
+            chain = owned;
+            return true;
+        }
+        // Runs the drop callbacks outside the queue lock.
+        int release() {
+            int count = 0;
+            while (chain != null) {
+                Task<?> first = chain;
+                chain = first.nextSwept;
+                first.nextSwept = null;
+                markDroppedUnrun(first);
+                if (first.queueDropped()) {
                     queuedCallback = true;
                 }
-                claimed++;
-                return true;
+                count++;
             }
-            return only == null;
+            return count;
         }
     }
-    private static final class ClaimFinished implements Predicate<Task<?>> {
+    private static final class CancelFinished implements Predicate<Task<?>> {
         private final Owner only;
+        private final long cutoff;
+        private Task<?> chain;
         private int claimed;
-        ClaimFinished(Owner only) {
+        CancelFinished(Owner only, long cutoff) {
             this.only = only;
+            this.cutoff = cutoff;
         }
         @Override
         public boolean test(Task<?> finished) {
-            if (finished.owner() == only && finished.claim(Task.FINISHED)) {
-                finished.droppedWithValue();
-                claimed++;
-                return true;
+            if (only != null && finished.owner() != only) {
+                return false;
             }
-            return false;
+            boolean before = only == null ? finished.generation() != cutoff
+                    : finished.ownerGeneration() != cutoff;
+            if (!before || !finished.claimFinished()) {
+                return false;
+            }
+            finished.pool.awaiting.decrementAndGet();
+            finished.nextSwept = chain;
+            chain = finished;
+            claimed++;
+            return true;
+        }
+        void release() {
+            while (chain != null) {
+                Task<?> first = chain;
+                chain = first.nextSwept;
+                first.nextSwept = null;
+                first.inCompleted = false;
+                first.queueDroppedWithValue();
+            }
+        }
+    }
+    private static final class TaskRing {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Task<?>[] items;
+        private int head;
+        private volatile int used;
+        TaskRing(int capacity) {
+            items = new Task<?>[capacity];
+        }
+        void offer(Task<?> task) {
+            lock.lock();
+            try {
+                if (used == items.length) {
+                    throw new IllegalStateException("WorkPool ring full");
+                }
+                items[(head + used) % items.length] = task;
+                used++;
+            } finally {
+                lock.unlock();
+            }
+        }
+        Task<?> poll() {
+            if (used == 0) {
+                return null;
+            }
+            lock.lock();
+            try {
+                if (used == 0) {
+                    return null;
+                }
+                Task<?> task = items[head];
+                items[head] = null;
+                head = (head + 1) % items.length;
+                used--;
+                return task;
+            } finally {
+                lock.unlock();
+            }
+        }
+        Task<?> pollReady(boolean deferRenderTick, long pump) {
+            if (used == 0) {
+                return null;
+            }
+            lock.lock();
+            try {
+                if (used == 0) {
+                    return null;
+                }
+                Task<?> task = items[head];
+                if (deferRenderTick && task.landedTick + 1L >= pump) {
+                    return null;
+                }
+                items[head] = null;
+                head = (head + 1) % items.length;
+                used--;
+                return task;
+            } finally {
+                lock.unlock();
+            }
+        }
+        boolean remove(Task<?> target) {
+            lock.lock();
+            try {
+                for (int i = 0, at = head; i < used; i++, at = after(at)) {
+                    int idx = at;
+                    if (items[idx] == target) {
+                        if (i < used - 1 - i) {
+                            for (int j = i; j > 0; j--) {
+                                int previous = idx == 0 ? items.length - 1 : idx - 1;
+                                items[idx] = items[previous];
+                                idx = previous;
+                            }
+                            items[head] = null;
+                            head = after(head);
+                        } else {
+                            for (int j = i + 1; j < used; j++) {
+                                int next = after(idx);
+                                items[idx] = items[next];
+                                idx = next;
+                            }
+                            items[idx] = null;
+                        }
+                        used--;
+                        return true;
+                    }
+                }
+                return false;
+            } finally {
+                lock.unlock();
+            }
+        }
+        boolean isEmpty() {
+            return used == 0;
+        }
+        private int after(int at) {
+            return at + 1 == items.length ? 0 : at + 1;
+        }
+        // Removes matches in place, keeping the order of the rest.
+        int removeIf(Predicate<Task<?>> filter) {
+            lock.lock();
+            try {
+                int kept = 0;
+                int removed = 0;
+                int from = head;
+                int to = head;
+                for (int read = 0; read < used; read++) {
+                    Task<?> task = items[from];
+                    from = after(from);
+                    if (filter.test(task)) {
+                        removed++;
+                    } else {
+                        items[to] = task;
+                        to = after(to);
+                        kept++;
+                    }
+                }
+                for (int i = kept; i < used; i++) {
+                    items[to] = null;
+                    to = after(to);
+                }
+                used = kept;
+                return removed;
+            } finally {
+                lock.unlock();
+            }
         }
     }
     private final java.util.concurrent.ConcurrentHashMap<String, Owner> owners =
             new java.util.concurrent.ConcurrentHashMap<>();
     private final Owner unowned = new Owner("");
-    private final AtomicLong submitted = new AtomicLong();
-    private final AtomicLong finished = new AtomicLong();
-    private final AtomicLong failed = new AtomicLong();
-    private final AtomicLong applied = new AtomicLong();
-    private final AtomicLong rejected = new AtomicLong();
-    private final AtomicLong discarded = new AtomicLong();
-    private final AtomicLong queueWaitMicros = new AtomicLong();
-    private final AtomicLong computeMicros = new AtomicLong();
-    private final AtomicLong applyWaitMicros = new AtomicLong();
-    private final AtomicLong applyAttempts = new AtomicLong();
+    private final AtomicLong submitted = new PaddedLong();
+    private final AtomicLong finished = new PaddedLong();
+    private final AtomicLong failed = new PaddedLong();
+    private final AtomicLong applied = new PaddedLong();
+    private final AtomicLong rejected = new PaddedLong();
+    private final AtomicLong discarded = new PaddedLong();
+    private final AtomicLong queueWaitMicros = new PaddedLong();
+    private final AtomicLong computeMicros = new PaddedLong();
+    private final AtomicLong applyWaitMicros = new PaddedLong();
+    private final AtomicLong applyAttempts = new PaddedLong();
     public static int defaultThreads() {
         return Background.threads();
     }
@@ -333,59 +622,102 @@ public final class WorkPool implements AutoCloseable {
         this(defaultThreads(), DEFAULT_QUEUE_CAPACITY);
     }
     public WorkPool(int threads, int queueSize) {
-        this(threads, queueSize, System::nanoTime);
+        this(threads, queueSize, DEFAULT_THREAD_PREFIX);
+    }
+    public WorkPool(int threads, int queueSize, String threadPrefix) {
+        this(threads, queueSize, SYSTEM_CLOCK, threadPrefix);
     }
     WorkPool(int threads, int queueSize, LongSupplier clock) {
-        this(threads, queueSize, clock, 30L, TimeUnit.SECONDS);
+        this(threads, queueSize, clock, DEFAULT_THREAD_PREFIX);
     }
-    WorkPool(int threads, int queueSize, LongSupplier clock, long keepAlive, TimeUnit keepAliveUnit) {
+    // keepAlive is accepted and ignored; workers live for pool life.
+    WorkPool(int threads, int queueSize, LongSupplier clock, long keepAlive, TimeUnit unit) {
+        this(threads, queueSize, clock, DEFAULT_THREAD_PREFIX);
+    }
+    private WorkPool(int threads, int queueSize, LongSupplier clock, String threadPrefix) {
         if (threads < 1) {
             throw new IllegalArgumentException("threads must be >= 1, was " + threads);
         }
+        if (queueSize < 1) {
+            throw new IllegalArgumentException("queueSize must be >= 1, was " + queueSize);
+        }
         this.clock = Objects.requireNonNull(clock, "clock");
-        ThreadFactory factory = Background.factory("sandpaper-worker-");
-        this.executor = new ThreadPoolExecutor(
-                threads, threads, keepAlive, keepAliveUnit,
-                new ArrayBlockingQueue<>(queueSize), factory,
-                new MarkRefused());
-        this.completedCapacity = queueSize + threads;
-        this.queueCapacity = queueSize;
+        timingEnabled = clock != SYSTEM_CLOCK;
+        workers = new WorkPoolWorkerThread.Factory(Objects.requireNonNull(threadPrefix, "threadPrefix"));
+        this.threads = threads;
+        queue = new WorkPoolPriorityQueue(queueSize, stopLock);
+        RenderCoreGuard.declareWorkers(threads);
+        completedCapacity = (int) Math.min(Integer.MAX_VALUE, (long) threads + queueSize);
+        callbackCapacity = (int) Math.min(Integer.MAX_VALUE, 2L * completedCapacity);
+        queueCapacity = queueSize;
+        completed = new TaskRing(completedCapacity);
+        renderCompleted = new TaskRing(completedCapacity);
+        droppedRing = new TaskRing(callbackCapacity);
+        workerThreads = new Thread[threads];
+    }
+    public void setTimingEnabled(boolean enabled) {
+        timingEnabled = enabled;
+    }
+    private boolean isTimingEnabled() {
+        return timingEnabled || CoreLog.isVerbose();
     }
     public int queueCapacity() {
         return queueCapacity;
     }
     public <T> boolean submit(Supplier<T> compute, Consumer<T> apply) {
-        return submitAs("", compute, apply, null, null, null);
+        return submitAs("", Priority.NORMAL, compute, apply, null, null, null);
     }
     public <T> boolean submit(Supplier<T> compute, Consumer<T> apply, Runnable onDrop) {
-        return submitAs("", compute, apply, null, Objects.requireNonNull(onDrop, "onDrop"),
+        return submitAs("", Priority.NORMAL, compute, apply, null, Objects.requireNonNull(onDrop, "onDrop"),
                 null);
     }
     public <T> boolean submit(Supplier<T> compute, Consumer<T> apply, Runnable onDrop,
                               Consumer<T> onComputedDrop) {
-        return submitAs("", compute, apply, null, Objects.requireNonNull(onDrop, "onDrop"),
+        return submitAs("", Priority.NORMAL, compute, apply, null, Objects.requireNonNull(onDrop, "onDrop"),
                 Objects.requireNonNull(onComputedDrop, "onComputedDrop"));
     }
     public <T> boolean submit(Supplier<T> compute, Consumer<T> apply, Receipt receipt) {
         Objects.requireNonNull(receipt, "receipt");
-        return submitAs("", compute, apply, receipt, null, null);
+        return submitAs("", Priority.NORMAL, compute, apply, receipt, null, null);
     }
     public <T> boolean submit(String owner, Supplier<T> compute, Consumer<T> apply) {
         checkOwner(owner);
-        return submitAs(owner, compute, apply, null, null, null);
+        return submitAs(owner, Priority.NORMAL, compute, apply, null, null, null);
     }
     public <T> boolean submit(String owner, Supplier<T> compute, Consumer<T> apply,
                               Receipt receipt) {
         Objects.requireNonNull(receipt, "receipt");
         checkOwner(owner);
-        return submitAs(owner, compute, apply, receipt, null, null);
+        return submitAs(owner, Priority.NORMAL, compute, apply, receipt, null, null);
     }
     public <T> boolean submit(String owner, Supplier<T> compute, Consumer<T> apply,
                               Receipt receipt, Runnable onDrop, Consumer<T> onComputedDrop) {
         checkOwner(owner);
-        return submitAs(owner, compute, apply, receipt,
+        return submitAs(owner, Priority.NORMAL, compute, apply, receipt,
                 Objects.requireNonNull(onDrop, "onDrop"),
                 Objects.requireNonNull(onComputedDrop, "onComputedDrop"));
+    }
+    private static final Consumer<Void> WARMUP = ignored -> { };
+
+    boolean submitWarmup(Runnable work) {
+        return submitAs("", Priority.LOW, () -> {
+            work.run();
+            return null;
+        }, WARMUP, null, null, null);
+    }
+
+    public <T> boolean submit(Priority priority, Supplier<T> compute, Consumer<T> apply) {
+        return submitAs("", priority, compute, apply, null, null, null);
+    }
+    public <T> boolean submit(String owner, Priority priority, Supplier<T> compute, Consumer<T> apply) {
+        checkOwner(owner);
+        return submitAs(owner, priority, compute, apply, null, null, null);
+    }
+    public <T> boolean submit(String owner, Priority priority, Supplier<T> compute, Consumer<T> apply,
+                              Receipt receipt, Runnable onDrop, Consumer<T> onComputedDrop) {
+        checkOwner(owner);
+        return submitAs(owner, priority, compute, apply, receipt,
+                Objects.requireNonNull(onDrop, "onDrop"), Objects.requireNonNull(onComputedDrop, "onComputedDrop"));
     }
     private static void checkOwner(String owner) {
         boolean blankButNotTheUnownedSentinel = owner != null
@@ -403,7 +735,28 @@ public final class WorkPool implements AutoCloseable {
             return unowned;
         }
         Owner known = owners.get(who);
-        return known != null ? known : owners.computeIfAbsent(who, Owner::new);
+        if (known != null && known.admitted) {
+            return known;
+        }
+        synchronized (owners) {
+            Owner owner = owners.computeIfAbsent(who, Owner::new);
+            if (!owner.admitted) {
+                owner.admissions++;
+            }
+            return owner;
+        }
+    }
+    private void finishAdmission(Owner owner, boolean accepted) {
+        if (owner == unowned || owner.admitted) {
+            return;
+        }
+        synchronized (owners) {
+            if (accepted) {
+                owner.admitted = true;
+            } else if (!owner.admitted && --owner.admissions == 0) {
+                owners.remove(owner.name(), owner);
+            }
+        }
     }
     @SuppressWarnings("unchecked")
     private <T> Task<T> keptTask(Receipt receipt, Owner owner) {
@@ -411,71 +764,226 @@ public final class WorkPool implements AutoCloseable {
             return null;
         }
         Task<?> kept = receipt.task;
-        if (kept == null || kept.pool != this || kept.owner != owner || kept.inExecutor) {
+        // A completed-queue reader may still hold the old task.
+        if (kept == null || kept.pool != this || kept.owner != owner || kept.inSubmit
+                || kept.inCompleted || owner.completionSweeps.get() != 0
+                || completionSweeps.get() != 0 || completionReaders.get() != 0) {
             return null;
         }
         return (Task<T>) kept;
     }
-    private <T> boolean submitAs(String who, Supplier<T> compute, Consumer<T> apply,
+    private <T> boolean submitAs(String who, Priority priority, Supplier<T> compute, Consumer<T> apply,
                                  Receipt receipt, Runnable onDrop, Consumer<T> onComputedDrop) {
-        if (receipt != null && !receipt.spent.compareAndSet(false, true)) {
+        Objects.requireNonNull(priority, "priority");
+        if (receipt != null && !Receipt.STATE.compareAndSet(receipt, Receipt.IDLE, Receipt.ACTIVE)) {
             throw new IllegalArgumentException("this WorkPool.Receipt has already been"
                     + " submitted."
                     + " Make a new Receipt per submit, or call rearm() once"
                     + " isEnded() is true.");
         }
+        if (stopping) {
+            if (receipt != null) {
+                receipt.state = Receipt.ENDED;
+            }
+            return refuse(REFUSED_STOPPED);
+        }
         long generation = epoch.get();
+        boolean timed = isTimingEnabled();
+        long stampNanos = timed ? clock.getAsLong() : 0L;
+        if (onDrop != null && !reserveSlot(callbackTasks, callbackCapacity)) {
+            if (receipt != null) {
+                receipt.state = Receipt.ENDED;
+            }
+            return refuseForCallbackCapacity();
+        }
         Owner owner = ownerFor(who);
         long ownerGeneration = owner.generation.get();
-        int stampMicros = micros(clock.getAsLong());
         Task<T> task = keptTask(receipt, owner);
         if (task == null) {
             task = new Task<>(this, owner, receipt, generation, ownerGeneration,
-                    compute, apply, onDrop, onComputedDrop, stampMicros);
+                    compute, apply, onDrop, onComputedDrop, priority, stampNanos, timed);
             if (receipt != null) {
                 receipt.task = task;
             }
         } else {
             task.load(generation, ownerGeneration, compute, apply, onDrop, onComputedDrop,
-                    stampMicros);
+                    priority, stampNanos, timed);
         }
-        submitted.incrementAndGet();
         try {
-            executor.execute(task);
-        } catch (Throwable rejectedExecution) {
-            if (task.claim(Task.QUEUED)) {
-                submitted.decrementAndGet();
-                boolean dequeued = executor.remove(task);
-                task.endUnrun(dequeued);
-                return refuse();
+            int admission = enqueue(task);
+            if (admission == ADMITTED) {
+                finishAdmission(owner, true);
+                if (submitRefusalReported.get()) {
+                    submitRefusalReported.set(false);
+                }
+                return true;
+            }
+            task.claim(Task.QUEUED);
+            task.endUnrun();
+            finishAdmission(owner, false);
+            return refuse(admission);
+        } finally {
+            task.inSubmit = false;
+        }
+    }
+    private int enqueue(Task<?> task) {
+        Throwable startupFailure = null;
+        stopLock.lock();
+        try {
+            int queued = queue.sizeLocked();
+            if (stopping) {
+                return REFUSED_STOPPED;
+            }
+            if (queued == queueCapacity) {
+                return REFUSED_FULL;
+            }
+            if (needsWorker(queued)) {
+                if (constructingWorker.get() != null) {
+                    if (workerCount == 0) {
+                        return REFUSED_START_REENTRY;
+                    }
+                    return offerTask(task);
+                }
+                try {
+                    Thread worker = constructWorker();
+                    queued = queue.sizeLocked();
+                    if (!stopping && queued < queueCapacity && needsWorker(queued)) {
+                        startWorker(worker);
+                    }
+                } catch (RuntimeException | Error failed) {
+                    if (!startFailureReported) {
+                        startFailureReported = true;
+                        startupFailure = failed;
+                    }
+                }
+            }
+            if (stopping) {
+                return REFUSED_STOPPED;
+            }
+            if (workerCount == 0) {
+                return REFUSED_START_FAILED;
+            }
+            return offerTask(task);
+        } finally {
+            stopLock.unlock();
+            if (startupFailure != null) {
+                CoreLog.error("Work pool could not start a worker", startupFailure);
             }
         }
-        if (task.refused) {
-            submitted.decrementAndGet();
-            task.endUnrun(true);
-            return refuse();
-        }
-        if (submitRefusalReported.get()) {
-            submitRefusalReported.set(false);
-        }
-        return true;
     }
-    private boolean refuse() {
+    private int offerTask(Task<?> task) {
+        submitted.incrementAndGet();
+        if (!queue.offerLocked(task)) {
+            submitted.decrementAndGet();
+            return REFUSED_FULL;
+        }
+        return ADMITTED;
+    }
+    private boolean needsWorker(int queued) {
+        return workerCount < threads && queued >= workerCount - busyWorkers;
+    }
+
+    private Thread constructWorker() {
+        constructingWorker.set(Boolean.TRUE);
+        // Inherited thread locals can call back into the pool.
+        stopLock.unlock();
+        try {
+            return workers.newThread(this::workLoop);
+        } finally {
+            stopLock.lock();
+            constructingWorker.remove();
+        }
+    }
+
+    private void startWorker(Thread worker) {
+        int live = liveWorkers.incrementAndGet();
+        try {
+            worker.start();
+        } catch (RuntimeException | Error failed) {
+            liveWorkers.decrementAndGet();
+            throw failed;
+        }
+        workerThreads[workerCount] = worker;
+        workerCount++;
+        startFailureReported = false;
+        peakWorkers.accumulateAndGet(live, Math::max);
+    }
+    private Runnable nextTask(boolean wasBusy) {
+        stopLock.lock();
+        try {
+            if (wasBusy) {
+                busyWorkers--;
+            }
+            Runnable next;
+            while ((next = queue.pollLocked()) == null) {
+                if (stopping) {
+                    return null;
+                }
+                try {
+                    queue.awaitLocked();
+                } catch (InterruptedException interrupted) {
+                    if (stopping) {
+                        return null;
+                    }
+                }
+            }
+            busyWorkers++;
+            return next;
+        } finally {
+            stopLock.unlock();
+        }
+    }
+    private static void applyWorkerPlanSafely() {
+        try {
+            RenderCoreGuard.applyWorkerPlan();
+        } catch (Throwable failed) {
+            CoreLog.error("Work pool could not apply the worker affinity plan", failed);
+        }
+    }
+
+    private void workLoop() {
+        try {
+            applyWorkerPlanSafely();
+            boolean wasBusy = false;
+            Runnable next;
+            while ((next = nextTask(wasBusy)) != null) {
+                wasBusy = true;
+                applyWorkerPlanSafely();
+                try {
+                    next.run();
+                } catch (Throwable ignored) {
+                    // Keep the worker alive if a task throws.
+                }
+            }
+        } finally {
+            liveWorkers.decrementAndGet();
+        }
+    }
+    private boolean refuse(int admission) {
         rejected.incrementAndGet();
-        reportSubmitRefusalOnce();
+        if (admission != REFUSED_START_FAILED) {
+            reportSubmitRefusalOnce(admission);
+        }
         return false;
     }
-    private void reportSubmitRefusalOnce() {
+    private boolean refuseForCallbackCapacity() {
+        rejected.incrementAndGet();
+        if (submitRefusalReported.compareAndSet(false, true)) {
+            CoreLog.error("Sandpaper's work pool has too many jobs with pending cleanup."
+                    + " Drain results before submitting more work.", null);
+        }
+        return false;
+    }
+    private void reportSubmitRefusalOnce(int admission) {
         if (!submitRefusalReported.compareAndSet(false, true)) {
             return;
         }
-        String cause = executor.isShutdown()
-                ? " The pool has been stopped."
-                        + " It takes no more work."
-                : " Its queue waiting for a worker is full."
-                        + " Raise the"
-                        + " queue capacity setting, give the pool more workers, or submit"
-                        + " less.";
+        String cause = switch (admission) {
+            case REFUSED_STOPPED -> " The pool has been stopped. It takes no more work.";
+            case REFUSED_FULL -> " Its queue waiting for a worker is full. Give the pool more workers, or submit less.";
+            case REFUSED_START_REENTRY -> " Its first worker is still being constructed on this thread.";
+            default -> throw new IllegalArgumentException("Unknown admission result: " + admission);
+        };
         CoreLog.error("Sandpaper's work pool refused a piece of work;"
                 + " it was never run." + cause, null);
     }
@@ -484,26 +992,29 @@ public final class WorkPool implements AutoCloseable {
             owned.receipt().droppedUnrun = true;
         }
     }
-    private static int micros(long nanos) {
-        return (int) (nanos / 1_000L);
-    }
-    private static long span(int microsDifference) {
-        return microsDifference > 0 ? microsDifference : 0L;
+    private static long elapsedMicros(long elapsedNanos) {
+        return Math.max(0L, elapsedNanos) / 1_000L;
     }
     public boolean hasPending() {
-        return awaiting.get() > 0 || !droppedCallbacks.isEmpty();
+        return ready.get() > 0 || droppedPending.get() > 0;
+    }
+    public boolean hasPendingDrops() {
+        return droppedPending.get() > 0;
+    }
+    public boolean isStopping() {
+        return stopping;
     }
     public void wakeOnResult(Runnable hook) {
         if (hook == null) {
-            onResult = null;
+            onResult.set(null);
             return;
         }
-        Runnable held = onResult;
-        if (held != null && held != hook) {
-            reportSecondWakeHook(held, hook);
-            return;
+        if (!onResult.compareAndSet(null, hook)) {
+            Runnable held = onResult.get();
+            if (held != null && held != hook) {
+                reportSecondWakeHook(held, hook);
+            }
         }
-        onResult = hook;
     }
     private void reportSecondWakeHook(Runnable held, Runnable offered) {
         if (!secondWakeHookReported.compareAndSet(false, true)) {
@@ -518,7 +1029,7 @@ public final class WorkPool implements AutoCloseable {
                         + offered.getClass().getName()));
     }
     private void wake() {
-        Runnable hook = onResult;
+        Runnable hook = onResult.get();
         if (hook == null) {
             return;
         }
@@ -538,10 +1049,16 @@ public final class WorkPool implements AutoCloseable {
                 crashed);
     }
     private boolean reserveApplySlot() {
-        if (awaiting.getAndIncrement() < completedCapacity) {
-            return true;
+        return reserveSlot(awaiting, completedCapacity);
+    }
+    private static boolean reserveSlot(AtomicInteger slots, int capacity) {
+        int held = slots.get();
+        while (held < capacity) {
+            if (slots.compareAndSet(held, held + 1)) {
+                return true;
+            }
+            held = slots.get();
         }
-        awaiting.decrementAndGet();
         return false;
     }
     private void reportOverflowOnce() {
@@ -550,17 +1067,30 @@ public final class WorkPool implements AutoCloseable {
         }
         CoreLog.error("Sandpaper's work pool is holding its cap of " + completedCapacity
                 + " finished result(s); this one is dropped."
-                + " Raise the queue capacity setting, raise results applied per tick, or"
-                + " submit less.", null);
+                + " Submit less.", null);
     }
-    private void reportApplyFailureOnce(Throwable crashed) {
-        if (!applyFailureReported.compareAndSet(false, true)) {
-            return;
+    private void reportComputeFailure(Owner owner, Throwable crash) {
+        long verdict = owner.computeFailures.admit(clock.getAsLong());
+        if (verdict == 0L) {
+            CoreLog.error("Work pool task failed; its result is dropped" + owner.logSuffix(), crash);
+        } else if (verdict > 0L) {
+            CoreLog.error(owner.computeFailures.key() + ": " + verdict + " more in the last 60 s;"
+                    + " latest: Work pool task failed; its result is dropped"
+                    + owner.logSuffix(), crash);
         }
-        CoreLog.error("A Sandpaper work pool result could not be applied; the consumer threw."
-                + " The result is dropped."
-                + " Fix the consumer named in the trace.",
-                crashed);
+    }
+    private void reportApplyFailure(Owner owner, Throwable crashed) {
+        long verdict = owner.applyFailures.admit(clock.getAsLong());
+        if (verdict == 0L) {
+            CoreLog.error("A Sandpaper work pool result could not be applied; the consumer threw."
+                    + " The result is dropped."
+                    + " Fix the consumer named in the trace." + owner.logSuffix(), crashed);
+        } else if (verdict > 0L) {
+            CoreLog.error(owner.applyFailures.key() + ": " + verdict + " more in the last 60 s;"
+                    + " latest: A Sandpaper work pool result could not be applied;"
+                    + " the consumer threw. The result is dropped."
+                    + " Fix the consumer named in the trace." + owner.logSuffix(), crashed);
+        }
     }
     private void captureOrReportDrainer() {
         Thread owner = drainer.get();
@@ -590,79 +1120,205 @@ public final class WorkPool implements AutoCloseable {
         return drainer.compareAndSet(seen, caller);
     }
     private int drainDroppedCallbacks(int maxItems) {
+        return drainDroppedCallbacks(maxItems, 0L, -1L, false);
+    }
+
+    private int drainDroppedCallbacks(int maxItems, long started, long budgetNanos, boolean madeProgress) {
         int ran = 0;
         while (ran < maxItems) {
-            Task<?> dropped = droppedCallbacks.poll();
+            if ((madeProgress || ran != 0) && spentRenderBudget(started, budgetNanos)) {
+                break;
+            }
+            Task<?> dropped = (Task<?>) droppedRing.poll();
             if (dropped == null) {
                 break;
             }
+            droppedPending.decrementAndGet();
             ran++;
             try {
                 dropped.runDrop();
             } catch (Throwable crashed) {
-                CoreLog.error("Work pool drop callback failed", crashed);
+                Owner owner = dropped.owner();
+                long verdict = owner.dropFailures.admit(clock.getAsLong());
+                if (verdict == 0L) {
+                    CoreLog.error("Work pool drop callback failed" + owner.logSuffix(), crashed);
+                } else if (verdict > 0L) {
+                    CoreLog.error(owner.dropFailures.key() + ": " + verdict
+                            + " more in the last 60 s; latest: Work pool drop callback failed"
+                            + owner.logSuffix(), crashed);
+                }
             }
         }
         return ran;
     }
-    public int drainCompleted(int maxItems) {
+    private boolean enterClientDrain() {
+        return draining.compareAndSet(false, true);
+    }
+    private void leaveDrain() {
+        draining.set(false);
+    }
+    private void removeResult(Task<?> task) {
+        if (renderOwners.contains(task.owner.name())) {
+            if (!renderCompleted.remove(task)) {
+                completed.remove(task);
+            }
+        } else if (!completed.remove(task)) {
+            renderCompleted.remove(task);
+        }
+    }
+    private void offerResult(Task<?> task) {
+        if (renderOwners.contains(task.owner.name())) {
+            task.landedTick = tickPumps.get();
+            renderCompleted.offer(task);
+        } else {
+            completed.offer(task);
+        }
+    }
+    public int drainDropped(int maxItems) {
+        if (maxItems <= 0) {
+            return 0;
+        }
         captureOrReportDrainer();
-        int droppedHere = drainDroppedCallbacks(maxItems);
+        if (!enterClientDrain()) {
+            return 0;
+        }
+        try {
+            return drainDroppedCallbacks(maxItems);
+        } finally {
+            leaveDrain();
+        }
+    }
+    private long pumpFor(long tickId) {
+        if (tickId == Long.MIN_VALUE) {
+            return tickPumps.incrementAndGet();
+        }
+        synchronized (pumpLock) {
+            if (pumpedTick == tickId) {
+                return tickPumps.get();
+            }
+            pumpedTick = tickId;
+            return tickPumps.incrementAndGet();
+        }
+    }
+    public int drainCompleted(int maxItems) {
+        return drainCompleted(maxItems, Long.MIN_VALUE);
+    }
+    public int drainCompleted(int maxItems, long tickId) {
+        captureOrReportDrainer();
+        if (!enterClientDrain()) {
+            return 0;
+        }
+        try {
+            long pump = pumpFor(tickId);
+            int dropAllowance = maxItems;
+            if (ready.get() > 0) {
+                dropAllowance = maxItems / 2;
+                if (maxItems == 1 && !droppedRing.isEmpty()) {
+                    dropAllowance = singleItemTurn.getAndIncrement() & 1;
+                }
+            }
+            int droppedHere = drainDroppedCallbacks(dropAllowance);
+            int allowance = maxItems - droppedHere;
+            int landed = drainRing(completed, allowance, pump, false);
+            landed += drainRing(renderCompleted, allowance - landed, pump, false);
+            drainDroppedCallbacks(maxItems - droppedHere - landed);
+            return landed;
+        } finally {
+            leaveDrain();
+        }
+    }
+    // Registers an opt-in name; returns the RENDER lane drain action.
+    public Runnable applyOnRender(String owner) {
+        renderOwners.add(Objects.requireNonNull(owner, "owner"));
+        return () -> drainRenderResults(RENDER_SLICE, -1L);
+    }
+    public LongConsumer applyOnRenderBudgeted(String owner) {
+        renderOwners.add(Objects.requireNonNull(owner, "owner"));
+        return remaining -> drainRenderResults(MAX_RENDER_RESULTS, Math.max(0L, remaining) / 2);
+    }
+    private void drainRenderResults(int allowance, long budgetNanos) {
+        captureOrReportDrainer();
+        if (renderCompleted.isEmpty() && droppedRing.isEmpty()) {
+            return;
+        }
+        if (!enterClientDrain()) {
+            return;
+        }
+        try {
+            long started = budgetNanos >= 0L ? clock.getAsLong() : 0L;
+            int attempted = drainRing(renderCompleted, allowance, tickPumps.get(), true, started, budgetNanos);
+            drainDroppedCallbacks(RENDER_SLICE, started, budgetNanos, attempted != 0);
+        } finally {
+            leaveDrain();
+        }
+    }
+    // Applies at most allowance results from one ring, allocation free.
+    private int drainRing(TaskRing ring, int allowance, long pump, boolean renderNow, long started, long budgetNanos) {
+        if (allowance <= 0) {
+            return 0;
+        }
         int landed = 0;
         int attempted = 0;
         long staleHere = 0L;
         long failedHere = 0L;
         int skipped = 0;
         long applyWaitHere = 0L;
-        int nowMicros = 0;
+        long nowNanos = 0L;
         boolean clockRead = false;
+        boolean timed = isTimingEnabled();
+        completionReaders.incrementAndGet();
         try {
-            while (attempted < maxItems - droppedHere && skipped < MAX_SKIPPED_POLLS_PER_DRAIN) {
-                Task<?> c = completed.poll();
+            while (attempted < allowance && skipped < MAX_SKIPPED_POLLS_PER_DRAIN) {
+                if (attempted != 0 && spentRenderBudget(started, budgetNanos)) {
+                    break;
+                }
+                boolean checkRenderTick = !renderNow && ring == renderCompleted;
+                Task<?> c = ring.pollReady(checkRenderTick, pump);
                 if (c == null) {
-                    if (overflowReported.get()) {
+                    if (ring == completed && overflowReported.get()) {
                         overflowReported.set(false);
-                    }
-                    if (applyFailureReported.get()) {
-                        applyFailureReported.set(false);
                     }
                     break;
                 }
-                if (!c.claim(Task.FINISHED)) {
+                c.inCompleted = false;
+                boolean claimed = c.claimFinished();
+                if (!claimed) {
+                    // A cancel claimed this result; its drop callback finishes it.
                     skipped++;
                     continue;
                 }
                 awaiting.decrementAndGet();
-                if (c.generation != epoch.get()
-                        || c.owner.generation.get() != c.ownerGeneration) {
+                if (c.stale()) {
                     c.droppedWithValue();
                     staleHere++;
                     skipped++;
                     continue;
                 }
-                if (!clockRead) {
-                    nowMicros = micros(clock.getAsLong());
-                    clockRead = true;
+                if (timed && c.timed) {
+                    if (!clockRead) {
+                        nowNanos = clock.getAsLong();
+                        clockRead = true;
+                    }
+                    long waited = nowNanos - c.stampNanos;
+                    if (waited < 0) {
+                        nowNanos = clock.getAsLong();
+                        waited = nowNanos - c.stampNanos;
+                    }
+                    applyWaitHere += elapsedMicros(waited);
                 }
-                int waited = nowMicros - c.stampMicros;
-                if (waited < 0) {
-                    nowMicros = micros(clock.getAsLong());
-                    waited = nowMicros - c.stampMicros;
-                }
-                applyWaitHere += span(waited);
                 attempted++;
                 try {
                     c.apply();
                     landed++;
                 } catch (Throwable crashed) {
                     failedHere++;
-                    reportApplyFailureOnce(crashed);
+                    reportApplyFailure(c.owner(), crashed);
                 } finally {
-                    c.release();
-                    c.endReceipt();
+                    c.finish();
                 }
             }
         } finally {
+            completionReaders.decrementAndGet();
             if (staleHere != 0L) {
                 discarded.addAndGet(staleHere);
             }
@@ -679,60 +1335,73 @@ public final class WorkPool implements AutoCloseable {
                 applyWaitMicros.addAndGet(applyWaitHere);
             }
         }
-        return landed;
+        return renderNow ? attempted : landed;
+    }
+    private int drainRing(TaskRing ring, int allowance, long pump, boolean renderNow) {
+        return drainRing(ring, allowance, pump, renderNow, 0L, -1L);
+    }
+    private boolean spentRenderBudget(long started, long budgetNanos) {
+        return budgetNanos >= 0L && clock.getAsLong() - started >= budgetNanos;
     }
     public int cancelAll() {
-        epoch.incrementAndGet();
-        ClaimQueued everybody = new ClaimQueued(null);
-        executor.getQueue().removeIf(everybody);
-        if (everybody.queuedCallback) {
+        long cutoff = nextEpoch();
+        return cancel(null, cutoff);
+    }
+    private long nextEpoch() {
+        return epoch.updateAndGet(current -> (current + 1L) & GENERATION_MASK);
+    }
+    private int cancel(Owner only, long cutoff) {
+        CancelQueued queued = new CancelQueued(only, cutoff);
+        queue.removeIf(queued);
+        int neverRan = queued.release();
+        cancelledBeforeRunning.addAndGet(neverRan);
+        discarded.addAndGet(neverRan);
+        int finished = sweepFinished(only, cutoff);
+        if (queued.queuedCallback || (finished != 0 && !droppedRing.isEmpty())) {
             wake();
         }
-        int neverRan = everybody.claimed;
-        discarded.addAndGet(neverRan);
-        cancelledBeforeRunning.addAndGet(neverRan);
-        int unapplied = pollClaimAndReleaseAll();
-        awaiting.addAndGet(-unapplied);
-        discarded.addAndGet(unapplied);
-        return neverRan + unapplied;
+        return neverRan + finished;
     }
-    private int pollClaimAndReleaseAll() {
-        int unapplied = 0;
-        for (Task<?> waiting = completed.poll(); waiting != null;
-                waiting = completed.poll()) {
-            if (waiting.claim(Task.FINISHED)) {
-                waiting.droppedWithValue();
-                unapplied++;
-            }
+    private int sweepFinished(Owner owner, long cutoff) {
+        if (completed.isEmpty() && renderCompleted.isEmpty()) {
+            return 0;
         }
-        return unapplied;
+        CancelFinished finished = new CancelFinished(owner, cutoff);
+        AtomicInteger sweeps = owner == null ? completionSweeps : owner.completionSweeps;
+        sweeps.incrementAndGet();
+        try {
+            int claimed = completed.removeIf(finished);
+            claimed += renderCompleted.removeIf(finished);
+            finished.release();
+            discarded.addAndGet(claimed);
+            return claimed;
+        } finally {
+            sweeps.decrementAndGet();
+        }
     }
     public int cancelAllFor(String owner) {
         if (owner == null || owner.isBlank()) {
             return 0;
         }
-        Owner target = ownerFor(owner);
-        target.generation.incrementAndGet();
-        int dropped = 0;
-        ClaimQueued queued = new ClaimQueued(target);
-        executor.getQueue().removeIf(queued);
-        if (queued.queuedCallback) {
-            wake();
+        Owner target = owners.get(owner);
+        if (target == null) {
+            return 0;
         }
-        dropped += queued.claimed;
-        cancelledBeforeRunning.addAndGet(dropped);
-        ClaimFinished finished = new ClaimFinished(target);
-        completed.removeIf(finished);
-        int swept = finished.claimed;
-        awaiting.addAndGet(-swept);
-        dropped += swept;
-        discarded.addAndGet(dropped);
-        return dropped;
+        long cutoff = target.generation.updateAndGet(current -> (current + 1L) & GENERATION_MASK);
+        return cancel(target, cutoff);
     }
     public Stats stats() {
-        return new Stats(executor.getCorePoolSize(), executor.getPoolSize(),
-                executor.getLargestPoolSize(), executor.getActiveCount(),
-                executor.getQueue().size(), awaiting.get(),
+        int active;
+        int queued;
+        stopLock.lock();
+        try {
+            active = busyWorkers;
+            queued = queue.sizeLocked();
+        } finally {
+            stopLock.unlock();
+        }
+        return new Stats(threads, liveWorkers.get(), peakWorkers.get(), active,
+                queued, awaiting.get(),
                 submitted.get(), finished.get(), failed.get(), applied.get(),
                 rejected.get(), discarded.get(),
                 queueWaitMicros.get(), computeMicros.get(), applyWaitMicros.get(),
@@ -743,45 +1412,84 @@ public final class WorkPool implements AutoCloseable {
         closeWithin(SHUTDOWN_GRACE_MILLIS, TimeUnit.MILLISECONDS);
     }
     public boolean closeWithin(long timeout, TimeUnit unit) {
-        epoch.incrementAndGet();
-        executor.shutdown();
-        boolean quiet;
+        // Finished results are swept by the second drain.
+        long started = System.nanoTime();
+        long window = Math.max(0L, unit.toNanos(timeout));
+        long ask = Math.min(ASK_STOP_NANOS, window);
+        long askAt = started + ask;
+        long deadline = started + window;
+        stopLock.lock();
         try {
-            quiet = executor.awaitTermination(timeout, unit);
-        } catch (InterruptedException cutShort) {
-            Thread.currentThread().interrupt();
-            quiet = false;
+            stopping = true;
+            queue.closeLocked();
+        } finally {
+            stopLock.unlock();
         }
-        long unfinished = 0L;
-        int neverStarted = 0;
-        long interrupted = 0L;
+        long cutoff = nextEpoch();
+        CancelQueued queued = new CancelQueued(null, cutoff);
+        queue.removeIf(queued);
+        int initiallyCancelled = queued.release();
+        cancelledBeforeRunning.addAndGet(initiallyCancelled);
+        discarded.addAndGet(initiallyCancelled);
+        boolean quiet = awaitWorkers(askAt);
         if (!quiet) {
-            unfinished = Math.max(0L,
+            long unfinished = initiallyCancelled + Math.max(0L,
                     submitted.get() - finished.get() - cancelledBeforeRunning.get());
-            List<Runnable> abandoned = executor.shutdownNow();
-            for (Runnable task : abandoned) {
-                if (task instanceof Task<?> owned && owned.claim(Task.QUEUED)) {
-                    markDroppedUnrun(task);
-                    owned.inExecutor = false;
-                    owned.dropped();
-                    neverStarted++;
+            String unfinishedOwners = workers.unfinishedOwners();
+            interruptWorkers();
+            if (ask < window) {
+                quiet = awaitWorkers(deadline);
+            }
+            if (!quiet) {
+                int neverStarted = initiallyCancelled;
+                long interrupted = Math.max(0L, unfinished - neverStarted);
+                CoreLog.error("Sandpaper's work pool was still busy "
+                        + unit.toMillis(timeout) + " ms after being asked to stop; stopped anyway."
+                        + " As many as " + unfinished + " task(s) had not finished,"
+                        + " " + neverStarted + " of which had not started."
+                        + " The other " + interrupted + " had started and"
+                        + " got an interrupt: a request and not a stop, and may still finish."
+                        + unfinishedOwners, null);
+            }
+        }
+        sweepFinished(null, epoch.get());
+        if (!droppedRing.isEmpty()) {
+            wake();
+        }
+        return quiet && callbackTasks.get() == 0;
+    }
+    private void interruptWorkers() {
+        for (Thread worker : workerThreads) {
+            if (worker != null) {
+                worker.interrupt();
+            }
+        }
+    }
+    private boolean awaitWorkers(long deadline) {
+        try {
+            for (int i = 0; i < workerCount; i++) {
+                Thread worker = workerThreads[i];
+                while (worker.isAlive()) {
+                    long left = deadline - System.nanoTime();
+                    if (left <= 0L) {
+                        return false;
+                    }
+                    TimeUnit.NANOSECONDS.timedJoin(worker, left);
                 }
             }
-            cancelledBeforeRunning.addAndGet(neverStarted);
-            interrupted = Math.max(0L, unfinished - neverStarted);
+            return true;
+        } catch (InterruptedException cutShort) {
+            Thread.currentThread().interrupt();
+            return false;
         }
-        int unapplied = pollClaimAndReleaseAll();
-        awaiting.addAndGet(-unapplied);
-        discarded.addAndGet((long) neverStarted + unapplied);
-        if (!quiet) {
-            CoreLog.error("Sandpaper's work pool was still busy "
-                    + unit.toMillis(timeout) + " ms after being asked to stop; stopped anyway."
-                    + " As many as " + unfinished + " task(s) had not finished,"
-                    + " " + neverStarted + " of which had not started."
-                    + " The other " + interrupted + " had started and"
-                    + " got an interrupt: a request and not a stop, and may still finish.", null);
-        }
-        return quiet;
+    }
+    @SuppressWarnings({"unused", "serial"})
+    private static final class PaddedLong extends AtomicLong {
+        private long p0, p1, p2, p3, p4, p5, p6, p7;
+    }
+    @SuppressWarnings({"unused", "serial"})
+    private static final class PaddedInteger extends AtomicInteger {
+        private long p0, p1, p2, p3, p4, p5, p6, p7;
     }
     public record Stats(int configuredThreads, int liveThreads, int peakThreads,
                         int active, int queued, int awaitingApply,

@@ -2,6 +2,9 @@ package dev.sandpaper.client.gui.theme;
 
 public interface ThemeHost {
 
+    // Width of the lit corner at the banner right end.
+    int BANNER_PEEK_ZONE = 22;
+
     MenuScrollPhysics scrollPhysics();
 
     BlendedPalette activePalette();
@@ -10,9 +13,20 @@ public interface ThemeHost {
 
     int engagedCount();
 
-    boolean isPeekMode();
+    default void playHover() {
+    }
 
-    void togglePeek();
+    default void playOptionStep(boolean forward) {
+    }
+
+    default void playOptionDefault() {
+    }
+
+    default void playSliderSettle() {
+    }
+
+    default void playPageJump(boolean forward) {
+    }
 
     void playApply();
 
@@ -28,6 +42,33 @@ public interface ThemeHost {
             boolean pointerInWindow);
 
     boolean handleCenterpieceClick(double mouseX, double mouseY);
+
+    default boolean hasCenterpieceCapture() {
+        return false;
+    }
+
+    default boolean handleCenterpieceDrag(double mouseX, double mouseY) {
+        return false;
+    }
+
+    default boolean handleCenterpieceUp(double mouseX, double mouseY) {
+        return false;
+    }
+
+    default boolean specialLayout() {
+        return false;
+    }
+
+    default boolean specialLayout(int page) {
+        return specialLayout();
+    }
+
+    default void paintFrame(int x, int y, int width, int height, int corner) {
+    }
+
+    default void paintGlassPanel(int x, int y, int width, int height) {
+        paintInfoPanel(x, y, width, height);
+    }
 
     void paintBackdropAndCenterpiece(int screenWidth, int screenHeight);
 

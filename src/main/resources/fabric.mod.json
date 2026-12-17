@@ -6,7 +6,7 @@
   "description": "A cooperative frame-budget scheduler and off-thread work pool for mods' periodic background work. Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.",
   "license": "GPL-3.0-or-later",
   "icon": "assets/sandpaper/icon.png",
-  "environment": "client",
+  "environment": "*",
   "entrypoints": {
     "client": [
       "dev.sandpaper.SandpaperClient"
@@ -22,7 +22,14 @@
     ]
   },
   "mixins": [
-    "sandpaper.mixins.json"
+    {
+      "config": "sandpaper.mixins.json",
+      "environment": "client"
+    },
+    {
+      "config": "sandpaper-vk.mixins.json",
+      "environment": "client"
+    }
   ],
   "depends": {
     "fabricloader": ">=${loader_version}",

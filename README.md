@@ -59,6 +59,10 @@ Sandpaper.workPool().submit("mymod", () -> buildTheExpensiveThing(), result -> u
 Add a settings page: implement `dev.sandpaper.api.settings.SettingsContributor`, and declare it under the
 `sandpaper-settings` entrypoint.
 
+Use the Vulkan bridge: register device feature or extension requests early through `dev.sandpaper.api.vk.DeviceAsks`,
+then read `dev.sandpaper.api.vk.VkBridges.current()` to register a client, query capabilities and budget, create buffers
+and staging rings, and build or record compute pipelines without backend-specific types.
+
 The rules a caller must obey are in `docs/CONTRACT.md`. Every public type is in `docs/API-INDEX.md`.
 
 ## Build

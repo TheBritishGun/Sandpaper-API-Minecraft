@@ -2,7 +2,7 @@ package dev.sandpaper.client.gui.options;
 import java.util.List;
 import java.util.Objects;
 import net.minecraft.network.chat.Component;
-public record OptPage(Component name, List<Group> groups, String icon) {
+public record OptPage(Component name, List<Group> groups, String icon, String tipKey, String mod) {
     public OptPage {
         Objects.requireNonNull(name, "name");
         groups = List.copyOf(groups);
@@ -10,11 +10,18 @@ public record OptPage(Component name, List<Group> groups, String icon) {
             throw new IllegalArgumentException("a page has no groups.");
         }
     }
+    public OptPage(Component name, List<Group> groups, String icon) {
+        this(name, groups, icon, null, null);
+    }
     public OptPage(Component name, List<Group> groups) {
         this(name, groups, null);
     }
     public static OptPage of(Component name, Group... groups) {
         return new OptPage(name, List.of(groups));
+    }
+    // Same page, with its mod name and sidebar summary key.
+    public OptPage owned(String modName, String summaryKey) {
+        return new OptPage(name, groups, icon, summaryKey, modName);
     }
     public record Group(Component name, Component description, List<Opt> options) {
         public Group {

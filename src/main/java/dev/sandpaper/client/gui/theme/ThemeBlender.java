@@ -25,7 +25,11 @@ public final class ThemeBlender {
     private int[] spanStart = new int[0];
     private int[] spanEnd = new int[0];
     private int[] spanTheme = new int[0];
+    private int[] spanFirstPage = new int[0];
+    private int[] pageSpan = new int[0];
+    private int pageCount;
     private int spanCount = 0;
+    private int spanHint = NONE;
     private int activeSpan = NONE;
     private int primarySpan = NONE;
     private int secondarySpan = NONE;
@@ -50,6 +54,9 @@ public final class ThemeBlender {
         int limit = Math.max(0, Math.min(count, Math.min(sectionY.length, Math.min(sectionEnd.length,
                 sectionTheme.length))));
         ensureCapacity(limit);
+        pageCount = limit;
+        spanHint = NONE;
+        Arrays.fill(pageSpan, 0, limit, NONE);
         int written = 0;
         int pendingStart = 0;
         int pendingEnd = 0;
@@ -69,7 +76,9 @@ public final class ThemeBlender {
                 }
                 pendingStart = start;
                 pendingTheme = theme;
+                spanFirstPage[written] = i;
             }
+            pageSpan[i] = written;
             pendingEnd = end;
         }
         if (pendingTheme != NONE) {
@@ -107,6 +116,28 @@ public final class ThemeBlender {
 
     public int spanThemeIndex(int span) {
         return spanTheme[span];
+    }
+
+    int firstPageInSpan(int span) {
+        return spanFirstPage[span];
+    }
+
+    int spanForPage(int page) {
+        return page >= 0 && page < pageCount ? pageSpan[page] : NONE;
+    }
+
+    int visiblePageOfTheme(int anchor, int theme) {
+        int nearest = NONE;
+        int distance = Integer.MAX_VALUE;
+        for (int page = 0; page < pageCount; page++) {
+            int span = pageSpan[page];
+            int away = Math.abs(page - anchor);
+            if (away < distance && span != NONE && spanTheme[span] == theme) {
+                nearest = page;
+                distance = away;
+            }
+        }
+        return nearest;
     }
 
     public int activeSpanIndex() {
@@ -183,6 +214,8 @@ public final class ThemeBlender {
             spanStart = Arrays.copyOf(spanStart, count);
             spanEnd = Arrays.copyOf(spanEnd, count);
             spanTheme = Arrays.copyOf(spanTheme, count);
+            spanFirstPage = Arrays.copyOf(spanFirstPage, count);
+            pageSpan = Arrays.copyOf(pageSpan, count);
         }
     }
 
@@ -224,6 +257,11 @@ public final class ThemeBlender {
         if (spanCount == 0) {
             return NONE;
         }
+        int hint = spanHint;
+        if (hint >= 0 && hint < spanCount && focusY >= spanStart[hint]
+                && (hint + 1 == spanCount || focusY < spanStart[hint + 1])) {
+            return hint;
+        }
         int low = 0;
         int high = spanCount;
         while (high - low > 1) {
@@ -234,6 +272,7 @@ public final class ThemeBlender {
                 high = mid;
             }
         }
+        spanHint = low;
         return low;
     }
 

@@ -44,6 +44,7 @@ public final class CoreLog {
                 toStandardError("the installed CoreLog sink threw; the line above "
                         + "went to standard error, not your log", broken);
             } catch (RuntimeException | Error nowhereLeft) {
+                // Terminal fallback failed; no safe error sink remains.
             }
         }
     }

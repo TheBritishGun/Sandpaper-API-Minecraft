@@ -4,7 +4,8 @@ import java.util.Objects;
 import net.minecraft.resources.Identifier;
 
 public sealed interface ThemeBackdrop
-        permits ThemeBackdrop.GradientOnly, ThemeBackdrop.StaticTexture, ThemeBackdrop.Custom {
+        permits ThemeBackdrop.GradientOnly, ThemeBackdrop.StaticTexture, ThemeBackdrop.Custom,
+                ThemeBackdrop.WorkbenchWood {
 
     record GradientOnly() implements ThemeBackdrop {
     }
@@ -44,8 +45,14 @@ public sealed interface ThemeBackdrop
         }
     }
 
+    record WorkbenchWood(WoodOverlay overlay, BackdropPainter deskOverlay) implements ThemeBackdrop {
+        public WorkbenchWood(WoodOverlay overlay) {
+            this(overlay, null);
+        }
+    }
+
     @FunctionalInterface
-    interface BackdropPainter extends AutoCloseable {
+    interface BackdropPainter extends ThemePainterHints, AutoCloseable {
         // Runs on the render thread only.
         void paint(ThemeSurface surface, BackdropContext ctx);
 
@@ -76,7 +83,5 @@ public sealed interface ThemeBackdrop
         double elapsedSeconds();
 
         double dtSeconds();
-
-        boolean peekActive();
     }
 }

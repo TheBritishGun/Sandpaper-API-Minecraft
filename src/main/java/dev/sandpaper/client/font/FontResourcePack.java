@@ -3,11 +3,20 @@ import com.google.common.collect.ImmutableSet;
 import dev.sandpaper.Sandpaper;
 import dev.sandpaper.font.FontLibrary;
 import dev.sandpaper.font.FontLibrary.Face;
+import dev.sandpaper.font.FontSafetyGate;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.LinkedHashMap;
 import java.util.Optional;
 import java.util.Set;
@@ -32,7 +41,7 @@ public final class FontResourcePack extends AbstractPackResources {
     public static final String PACK_ID = "sandpaper_fonts";
     private static final String FONT_DIRECTORY = "font/";
     private static final String FONT_DEFINITION_SUFFIX = ".json";
-    // Vanilla's default font.
+    // Identifier for Minecraft's default fallback font.
     static final String DEFAULT_NAMESPACE = "minecraft";
     static final String DEFAULT_PATH = "font/default.json";
     static final String FALLBACK_FONT = DEFAULT_NAMESPACE + ":default";
@@ -47,6 +56,7 @@ public final class FontResourcePack extends AbstractPackResources {
         return path.substring(FONT_DIRECTORY.length(),
                 path.length() - FONT_DEFINITION_SUFFIX.length());
     }
+    private static final Set<OpenOption> READ_NO_LINKS = Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
     private static final Set<String> OURS = ImmutableSet.of(NAMESPACE);
     private static final Set<String> OURS_AND_VANILLAS =
             ImmutableSet.of(NAMESPACE, DEFAULT_NAMESPACE);
@@ -156,7 +166,7 @@ public final class FontResourcePack extends AbstractPackResources {
         if (!FontLibrary.looksLikeTrueType(face.file())) {
             LOGGER.warn("Sandpaper font \"{}\" ({}) does not start with a TrueType "
                     + "signature. Ignored, vanilla lettering used. Choose a .ttf "
-                    + "or a TrueType .otf.",
+                    + "file.",
                     face.displayName(), face.file());
         }
     }
@@ -226,14 +236,77 @@ public final class FontResourcePack extends AbstractPackResources {
             if (face == null || !library.contains(face.file())) {
                 return null;
             }
-            return () -> {
-                if (!library.contains(face.file())) {
-                    throw new IOException("font file is outside the font folder");
-                }
-                return Files.newInputStream(face.file());
-            };
+            return () -> new VerifiedFaceStream(servedFace(face.file()));
         }
         return null;
+    }
+    public static ByteBuffer admitStream(InputStream in) throws IOException {
+        if (in instanceof VerifiedFaceStream verified) {
+            byte[] admitted = verified.takeUntouched();
+            if (admitted != null) {
+                return copyToNative(admitted, FontGuard::lwjgl);
+            }
+        }
+        return FontGuard.admit(in);
+    }
+    static ByteBuffer admitStream(InputStream in, Supplier<FontGuard.Memory> memories,
+            Supplier<byte[]> safes) throws IOException {
+        if (in instanceof VerifiedFaceStream verified) {
+            byte[] admitted = verified.takeUntouched();
+            if (admitted != null) {
+                return copyToNative(admitted, memories);
+            }
+        }
+        return FontGuard.admit(in, FontSafetyGate.maxFileBytes(), memories, safes);
+    }
+    private static ByteBuffer copyToNative(byte[] admitted, Supplier<FontGuard.Memory> memories) {
+        FontGuard.Memory memory = memories.get();
+        ByteBuffer buffer = memory.alloc(admitted.length);
+        if (buffer == null) {
+            throw new IllegalStateException("could not allocate " + admitted.length + " bytes");
+        }
+        try {
+            buffer.put(admitted).flip();
+            return buffer;
+        } catch (RuntimeException | Error failed) {
+            try {
+                buffer.clear();
+                memory.free(buffer);
+            } catch (RuntimeException | Error alsoFailed) {
+                if (alsoFailed != failed) {
+                    failed.addSuppressed(alsoFailed);
+                }
+            }
+            throw failed;
+        }
+    }
+    private static final class VerifiedFaceStream extends ByteArrayInputStream {
+        private VerifiedFaceStream(byte[] bytes) {
+            super(bytes);
+        }
+        private byte[] takeUntouched() {
+            if (pos != 0 || mark != 0 || count != buf.length || buf.length == 0) {
+                return null;
+            }
+            pos = count;
+            return buf;
+        }
+    }
+    // Canonical bytes of a regular font folder file; escapes throw.
+    private byte[] servedFace(Path file) throws IOException {
+        if (!library.contains(file)) {
+            throw new IOException("font file is outside the font folder");
+        }
+        BasicFileAttributes own = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (own.isSymbolicLink() || own.isOther() || !own.isRegularFile()) {
+            throw new IOException("font file is not a regular file");
+        }
+        try (SeekableByteChannel channel = Files.newByteChannel(file, READ_NO_LINKS)) {
+            if (!library.contains(file)) {
+                throw new IOException("font file is outside the font folder");
+            }
+            return FontGuard.admitBytes(Channels.newInputStream(channel), channel.size());
+        }
     }
     @Override
     public void listResources(PackType type, String namespace, String prefix,
@@ -254,6 +327,7 @@ public final class FontResourcePack extends AbstractPackResources {
         if (!NAMESPACE.equals(namespace)) {
             return;
         }
+        // Every face stays listed: live lettering needs each definition.
         for (Face face : library.faces()) {
             String path = definitionPath(face.id());
             if (!path.startsWith(prefix)) {

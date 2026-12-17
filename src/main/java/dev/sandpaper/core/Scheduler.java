@@ -1,19 +1,17 @@
 package dev.sandpaper.core;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.IntBinaryOperator;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
-// Cooperative frame budget scheduler; register and pump from one thread.
 public final class Scheduler {
-    private static final boolean FRAME_SPREAD = Boolean.getBoolean("sandpaper.frameSpread");
-    private static final IntBinaryOperator WITH_BIT = (said, bit) -> said | bit;
-    private static final boolean TICK_VALUES = Boolean.getBoolean("sandpaper.tickValues");
+    private static final LongSupplier SYSTEM_CLOCK = System::nanoTime;
     private final LongSupplier clock;
     private final LaneState[] lanes;
     private final ByUrgency byUrgency = new ByUrgency();
@@ -38,395 +36,166 @@ public final class Scheduler {
             if (byWeight != 0) {
                 return byWeight;
             }
-            return Long.compare(a.dueSinceNanos, b.dueSinceNanos);
+            int byAge = Long.compare(a.dueSinceNanos - b.dueSinceNanos, 0L);
+            return byAge != 0 ? byAge : Integer.compare(a.index, b.index);
         }
     }
+    // Guards lane collections and scheduler control state.
+    private final ReentrantLock stateLock = new ReentrantLock();
     private volatile int registrationCount;
-    private long tickValuesEngaged = 0L;
-    // Returns the registration count.
-    public int registrations() {
-        return registrationCount;
+    private volatile long tickValuesEngaged;
+    private static final VarHandle TICK_VALUES = longField(Scheduler.class, "tickValuesEngaged");
+    // Release suffices: every writer holds stateLock.
+    private static VarHandle longField(Class<?> owner, String name) {
+        try {
+            return MethodHandles.privateLookupIn(owner, MethodHandles.lookup())
+                    .findVarHandle(owner, name, long.class);
+        } catch (ReflectiveOperationException error) {
+            throw new ExceptionInInitializerError(error);
+        }
     }
-    private volatile Thread pumper;
-    private static final long LEGACY = 0L;
-    private static final long ENROLLING = 1L;
-    private static final long STRICT = 2L;
-    private static final long PHASE_MASK = ENROLLING | STRICT;
-    private static final int TICKET_SHIFT = 2;
-    private static final long TICKET_UNIT = 1L << TICKET_SHIFT;
-    private static final long MAX_FOREIGN_TICKETS = 0x3fff_ffffL;
-    private static final long LEGACY_FULL = MAX_FOREIGN_TICKETS << TICKET_SHIFT;
-    private static final long LEGACY_LAST_SLOT = LEGACY_FULL - TICKET_UNIT;
-    private static final long LEGACY_ENTRY_GATE = LEGACY_FULL + TICKET_UNIT;
-    private final AtomicLong admission = new AtomicLong();
-    private final Object ownerClaim = new Object();
-    private int ownerPumpDepth;
-    private int ownerMutationDepth;
-    private boolean ownerCallback;
-    private boolean ownerEnrolling;
-    private boolean ownerStrict;
+    private Thread pumper;
     private int enrolledSpread;
     private long frameSpreadEngaged;
     private long frameSpreadLate;
     private long frameSpreadCompletedParts;
+    private final FailureLimiter nestedPumpFailures = new FailureLimiter("Scheduler.pump");
 
-    private long takeLegacyTicket() {
-        long word = admission.get();
-        long phase = word & PHASE_MASK;
-        if (phase != LEGACY) {
-            return phase;
-        }
-        long ticketWord = word & ~LEGACY_ENTRY_GATE;
-        if (ticketWord == LEGACY_FULL) {
-            throw new IllegalStateException("Too many foreign Scheduler calls");
-        }
-        if ((word & LEGACY_ENTRY_GATE) == 0L || ticketWord == LEGACY_LAST_SLOT) {
-            long witness = admission.compareAndExchange(word, word + TICKET_UNIT);
-            if (witness == word) {
-                return LEGACY;
-            }
-            phase = witness & PHASE_MASK;
-            if (phase != LEGACY) {
-                return phase;
-            }
-        }
-        return takeContendedLegacyTicket();
+    public int registrations() {
+        return registrationCount;
     }
 
-    private long takeContendedLegacyTicket() {
-        synchronized (admission) {
-            long phase = admission.get() & PHASE_MASK;
-            if (phase != LEGACY) {
-                return phase;
-            }
-            long word = admission.getAndAdd(LEGACY_ENTRY_GATE);
-            phase = word & PHASE_MASK;
-            if (phase != LEGACY) {
-                return phase;
-            }
-            if (word == LEGACY_LAST_SLOT) {
-                long gatedLastSlot = LEGACY_ENTRY_GATE + LEGACY_LAST_SLOT;
-                long witness = admission.compareAndExchange(gatedLastSlot, LEGACY_FULL);
-                if (witness == gatedLastSlot) {
-                    return LEGACY;
-                }
-                word = witness - LEGACY_ENTRY_GATE;
-            }
-            if (word < LEGACY_LAST_SLOT) {
-                admission.addAndGet(TICKET_UNIT - LEGACY_ENTRY_GATE);
-                return LEGACY;
-            }
-            admission.addAndGet(-LEGACY_ENTRY_GATE);
-        }
-        throw new IllegalStateException("Too many foreign Scheduler calls");
-    }
-
-    private void leaveForeignCall() {
-        admission.addAndGet(-TICKET_UNIT);
-    }
-
-    private void leaveOwnerCall(boolean pump) {
-        if (pump) {
-            ownerPumpDepth--;
-        } else {
-            ownerMutationDepth--;
-        }
-        if (ownerStrict && enrolledSpread == 0 && ownerPumpDepth == 0 && ownerMutationDepth == 0) {
-            ownerStrict = false;
-            admission.set(LEGACY);
-        }
-    }
-
-    private void leaveCall(boolean ownerCall, boolean pump) {
-        if (ownerCall) {
-            leaveOwnerCall(pump);
-        } else {
-            leaveForeignCall();
-        }
-    }
-
-    private boolean enterMutation(Call call) {
-        if (pumper == Thread.currentThread()) {
-            if (ownerEnrolling) {
-                throw new IllegalStateException("Frame-spread enrollment is in progress");
-            }
-            ownerMutationDepth++;
+    private boolean isSpreadScope() {
+        if (enrolledSpread != 0) {
             return true;
         }
-        if (takeLegacyTicket() != LEGACY) {
-            throw new IllegalStateException("Scheduler." + call.method
-                    + " requires the frame-spread owner thread");
+        for (LaneState current : lanes) {
+            if (current.spreadPump) {
+                return true;
+            }
         }
         return false;
     }
 
-    private boolean enterPump(Lane lane) {
-        Thread caller = Thread.currentThread();
-        if (pumper == caller) {
-            if (ownerStrict || ownerEnrolling) {
-                if (ownerPumpDepth != 0 || ownerMutationDepth != 0) {
-                    throw new IllegalStateException("Frame-spread scheduler call is already in progress");
-                }
-                Objects.requireNonNull(lane, "lane");
-            }
-            ownerPumpDepth++;
-            return true;
-        }
-        return enterForeignPump(caller, lane);
-    }
-
-    private boolean enterForeignPump(Thread caller, Lane lane) {
-        long phase = takeLegacyTicket();
-        if (phase == LEGACY) {
-            return bindLegacyPumpOrKeepTicket(caller);
-        }
-        if (phase == STRICT) {
-            Thread owner = pumper;
-            if (owner != null && !owner.isAlive()) {
-                synchronized (ownerClaim) {
-                    owner = pumper;
-                    boolean ownerTerminated = owner != null && !owner.isAlive();
-                    phase = takeLegacyTicket();
-                    if (phase == LEGACY) {
-                        return bindLegacyPumpOrKeepTicket(caller);
-                    }
-                    if (phase == STRICT && ownerTerminated) {
-                        Objects.requireNonNull(lane, "lane");
-                        if (claimStrictOwner(caller, true)) {
-                            return true;
-                        }
-                    }
-                }
+    private boolean anyLanePumping() {
+        for (LaneState current : lanes) {
+            if (current.pumping) {
+                return true;
             }
         }
-        throw new IllegalStateException("Scheduler.pump requires the frame-spread owner thread");
-    }
-
-    private boolean bindLegacyPumpOrKeepTicket(Thread caller) {
-        boolean keepTicket = false;
-        try {
-            Thread owner = pumper;
-            if (owner == null || !owner.isAlive()) {
-                synchronized (ownerClaim) {
-                    owner = pumper;
-                    if (owner == null || !owner.isAlive()) {
-                        bindOwner(caller, true);
-                        return true;
-                    }
-                }
-            }
-            keepTicket = true;
-            return false;
-        } finally {
-            if (!keepTicket) {
-                leaveForeignCall();
-            }
-        }
-    }
-
-    private boolean claimStrictOwner(Thread caller, boolean pump) {
-        if ((admission.get() & PHASE_MASK) != STRICT) {
-            return false;
-        }
-        admission.getAndAdd(TICKET_UNIT);
-        try {
-            bindOwner(caller, pump);
-            return true;
-        } finally {
-            leaveForeignCall();
-        }
-    }
-
-    private void bindOwner(Thread caller, boolean pump) {
-        if (pump) {
-            ownerPumpDepth++;
-        } else {
-            ownerMutationDepth++;
-        }
-        pumper = caller;
-    }
-
-    private static IllegalStateException spreadRegistrationRejected() {
-        return new IllegalStateException("Scheduler.registerFrameSpread requires an exclusive owner thread");
-    }
-
-    // Returns true when this call reserved the first enrollment transition.
-    private boolean enterSpreadRegistration(Thread caller) {
-        if (pumper == caller) {
-            if (ownerMutationDepth != 0 || ownerPumpDepth > 1
-                    || (ownerPumpDepth == 1 && !ownerCallback)) {
-                throw spreadRegistrationRejected();
-            }
-            if (ownerStrict) {
-                ownerMutationDepth++;
-                return false;
-            }
-            reserveFirstEnrollment();
-        } else {
-            synchronized (ownerClaim) {
-                Thread owner = pumper;
-                if (owner != null && owner.isAlive()) {
-                    throw spreadRegistrationRejected();
-                }
-                if (owner != null && claimStrictOwner(caller, false)) {
-                    return false;
-                }
-                reserveFirstEnrollment();
-            }
-        }
-        return true;
-    }
-
-    private void reserveFirstEnrollment() {
-        long word = admission.compareAndExchange(LEGACY, ENROLLING);
-        if (word == LEGACY_ENTRY_GATE) {
-            synchronized (admission) {
-                word = admission.compareAndExchange(LEGACY, ENROLLING);
-            }
-        }
-        if (word != LEGACY) {
-            throw spreadRegistrationRejected();
-        }
-        ownerEnrolling = true;
-        ownerMutationDepth++;
-    }
-
-    private void publishFirstEnrollment(Thread caller) {
-        if (pumper != caller) {
-            synchronized (ownerClaim) {
-                pumper = caller;
-            }
-        }
-        ownerStrict = true;
-        admission.set(STRICT);
+        return false;
     }
 
     private boolean checkSpreadOwner(String method) {
-        Thread owner = pumper;
-        if (owner == null) {
+        if (pumper == null) {
             return false;
         }
-        if (owner != Thread.currentThread()) {
-            throw new IllegalStateException(method + " requires the frame-spread owner thread");
-        }
-        return true;
-    }
-    private enum Call {
-        REGISTER("register"),
-        REGISTER_SLICED("registerSliced"),
-        REGISTER_VALUES("registerValues"),
-        REGISTER_SLICED_VALUES("registerSlicedValues"),
-        CANCEL_ALL_FOR("cancelAllFor"),
-        CANCEL_ALL("cancelAll"),
-        STATS("stats"),
-        TICK_VALUES_ENGAGED("tickValuesEngaged"),
-        COUNTER_READ("the Handle counters"),
-        RETIME("the Handle retimes");
-        final String method;
-        Call(String method) {
-            this.method = method;
-        }
-    }
-    private final AtomicInteger reportedOffThread = new AtomicInteger();
-    // Reports once per method per scheduler.
-    private void reportIfOffThread(Call call) {
-        Thread owner = pumper;
         Thread caller = Thread.currentThread();
-        if (owner == null || owner == caller) {
-            return;
+        if (pumper == caller) {
+            return true;
         }
-        int bit = 1 << call.ordinal();
-        if ((reportedOffThread.getAndAccumulate(bit, WITH_BIT) & bit) != 0) {
-            return;
+        if (!pumper.isAlive() && !anyLanePumping()) {
+            pumper = caller;
+            return true;
         }
-        CoreLog.error("Sandpaper's Scheduler." + call.method + " was called from thread '"
-                + caller.getName() + "', but this Scheduler is pumped by '"
-                + owner.getName() + "'. Use Sandpaper's WorkPool for work off the"
-                + " pumping thread, or give this caller its own Scheduler pumped by"
-                + " its own thread."
-                + " Reported once each; the"
-                + " other " + (Call.values().length - 1) + " checks still report.",
-                new IllegalStateException("off-thread Scheduler." + call.method
-                        + " from " + caller.getName()));
+        throw new IllegalStateException(method + " requires the frame-spread owner thread");
     }
-    private void reportIfOffThreadCounterRead(String accessor) {
-        Thread owner = pumper;
+
+    private void checkSpreadMutator(String method) {
+        if (!isSpreadScope()) {
+            return;
+        }
         Thread caller = Thread.currentThread();
-        if (owner == null || owner == caller) {
+        if (pumper == caller) {
             return;
         }
-        int bit = 1 << Call.COUNTER_READ.ordinal();
-        if ((reportedOffThread.getAndAccumulate(bit, WITH_BIT) & bit) != 0) {
+        if (pumper == null || (!pumper.isAlive() && !anyLanePumping())) {
+            pumper = caller;
             return;
         }
-        CoreLog.error("Sandpaper's Handle." + accessor + "() was called from thread '"
-                + caller.getName() + "', but the Scheduler behind this Handle is pumped by"
-                + " '" + owner.getName() + "'. The value may be stale or torn,"
-                + " and is still wrong."
-                + " Read the counters on the pumping thread."
-                + " Reported once for "
-                + Call.COUNTER_READ.method + ".",
-                new IllegalStateException("off-thread Handle." + accessor + " from "
-                        + caller.getName()));
+        throw new IllegalStateException(method + " requires the frame-spread owner thread");
     }
-    private void reportIfOffThreadRetime(String method) {
-        Thread owner = pumper;
-        Thread caller = Thread.currentThread();
-        if (owner == null || owner == caller) {
+
+    private void reportNestedPump(Lane lane) {
+        long suppressed = nestedPumpFailures.admit(sampleClock());
+        if (suppressed < 0L) {
             return;
         }
-        int bit = 1 << Call.RETIME.ordinal();
-        if ((reportedOffThread.getAndAccumulate(bit, WITH_BIT) & bit) != 0) {
-            return;
+        String line = "Sandpaper's Scheduler.pump was called from a job on lane "
+                + lane + "; the nested call was refused.";
+        if (suppressed > 0L) {
+            line = nestedPumpFailures.key() + ": " + suppressed + " more in the last 60 s; latest: " + line;
         }
-        CoreLog.error("Sandpaper's Handle." + method + "() was called from thread '"
-                + caller.getName() + "', but the Scheduler behind this Handle is pumped by"
-                + " '" + owner.getName() + "'. Retime from a job on the pumping thread;"
-                + " use Handle.expedite from another thread."
-                + " Reported once for "
-                + Call.RETIME.method + ".",
-                new IllegalStateException("off-thread Handle." + method + " from "
-                        + caller.getName()));
+        logError(line, new IllegalStateException("nested Scheduler.pump on lane " + lane));
     }
+    private long sampleClock() {
+        if (clock == SYSTEM_CLOCK) {
+            return clock.getAsLong();
+        }
+        stateLock.unlock();
+        try {
+            return clock.getAsLong();
+        } finally {
+            stateLock.lock();
+        }
+    }
+
+    private void logError(String message, Throwable failure) {
+        stateLock.unlock();
+        try {
+            CoreLog.error(message, failure);
+        } finally {
+            stateLock.lock();
+        }
+    }
+
+    private void logVerbose(String message) {
+        stateLock.unlock();
+        try {
+            CoreLog.verbose(message);
+        } finally {
+            stateLock.lock();
+        }
+    }
+
+    public Scheduler() {
+        this(SYSTEM_CLOCK);
+    }
+
     public Scheduler(LongSupplier nanoClock) {
         this.clock = nanoClock;
         Lane[] all = Lane.values();
         this.lanes = new LaneState[all.length];
         for (int i = 0; i < all.length; i++) {
-            lanes[i] = new LaneState(this, nanoClock);
+            lanes[i] = new LaneState(this);
         }
     }
     // Registers periodic work and returns its handle.
     public Handle register(JobSpec spec, Job job) {
-        boolean ownerCall = enterMutation(Call.REGISTER);
+        Objects.requireNonNull(spec, "spec");
+        Objects.requireNonNull(job, "job");
+        stateLock.lock();
         try {
-            reportIfOffThread(Call.REGISTER);
-            Objects.requireNonNull(spec, "spec");
-            Objects.requireNonNull(job, "job");
+            checkSpreadMutator("Scheduler.register");
             Entry e = newEntry(spec, true);
             e.job = job;
             return addPeriodic(e);
         } finally {
-            leaveCall(ownerCall, false);
+            stateLock.unlock();
         }
     }
     // Registers periodic work with Tick values.
     public Handle registerValues(JobSpec spec, ValuesJob job) {
-        boolean ownerCall = enterMutation(Call.REGISTER_VALUES);
+        Objects.requireNonNull(spec, "spec");
+        Objects.requireNonNull(job, "job");
+        stateLock.lock();
         try {
-            reportIfOffThread(Call.REGISTER_VALUES);
-            Objects.requireNonNull(spec, "spec");
-            Objects.requireNonNull(job, "job");
+            checkSpreadMutator("Scheduler.registerValues");
             Entry e = newEntry(spec, true);
-            if (TICK_VALUES) {
-                e.valuesJob = job;
-            } else {
-                e.job = tick -> job.run(tick.sinceLastRunNanos(), tick.pumpsSinceLastRun(),
-                        tick.catchUp(), tick.remainingNanos(), tick.runIndex());
-            }
+            e.valuesJob = job;
             return addPeriodic(e);
         } finally {
-            leaveCall(ownerCall, false);
+            stateLock.unlock();
         }
     }
     private static Handle addPeriodic(Entry e) {
@@ -434,40 +203,36 @@ public final class Scheduler {
         if (e.spec.hasDeadline() && !e.mustRun) {
             e.lane.deadlined++;
         }
-        e.lane.rescan = true;
+        e.lane.pendingPeriodic.add(e);
+        e.lane.owner.registrationCount++;
         return e;
     }
     // Registers sliced work for leftover budget.
     public Handle registerSliced(JobSpec spec, SlicedJob job) {
-        boolean ownerCall = enterMutation(Call.REGISTER_SLICED);
+        Objects.requireNonNull(spec, "spec");
+        Objects.requireNonNull(job, "job");
+        stateLock.lock();
         try {
-            reportIfOffThread(Call.REGISTER_SLICED);
-            Objects.requireNonNull(spec, "spec");
-            Objects.requireNonNull(job, "job");
+            checkSpreadMutator("Scheduler.registerSliced");
             Entry e = newEntry(spec, false);
             e.slicedJob = job;
             return addSliced(e);
         } finally {
-            leaveCall(ownerCall, false);
+            stateLock.unlock();
         }
     }
     // Registers sliced work with Tick values.
     public Handle registerSlicedValues(JobSpec spec, ValuesStep step) {
-        boolean ownerCall = enterMutation(Call.REGISTER_SLICED_VALUES);
+        Objects.requireNonNull(spec, "spec");
+        Objects.requireNonNull(step, "step");
+        stateLock.lock();
         try {
-            reportIfOffThread(Call.REGISTER_SLICED_VALUES);
-            Objects.requireNonNull(spec, "spec");
-            Objects.requireNonNull(step, "step");
+            checkSpreadMutator("Scheduler.registerSlicedValues");
             Entry e = newEntry(spec, false);
-            if (TICK_VALUES) {
-                e.valuesStep = step;
-            } else {
-                e.slicedJob = tick -> step.step(tick.sinceLastRunNanos(), tick.pumpsSinceLastRun(),
-                        tick.catchUp(), tick.remainingNanos(), tick.runIndex());
-            }
+            e.valuesStep = step;
             return addSliced(e);
         } finally {
-            leaveCall(ownerCall, false);
+            stateLock.unlock();
         }
     }
     private static Handle addSliced(Entry e) {
@@ -476,52 +241,43 @@ public final class Scheduler {
             state.reserveSlicedCapacity(1);
         }
         state.sliced.add(e);
-        state.slicedWakeNanos = Long.MIN_VALUE;
+        state.owner.registrationCount++;
+        state.resetSlicedWake();
         return e;
     }
-    /** Registers indexed parts on the spec's lane. */
+    // Registers indexed parts on the spec's lane.
     public FrameSpreadHandle registerFrameSpread(JobSpec spec, int parts, int maxPumps, FramePart work) {
         Objects.requireNonNull(spec, "spec");
         Objects.requireNonNull(work, "work");
         if (parts < 1 || maxPumps < 1) {
             throw new IllegalArgumentException("parts and maxPumps must be positive");
         }
-        LaneState state = lanes[spec.lane().ordinal()];
-        Thread caller = Thread.currentThread();
-        boolean firstEnrollment = enterSpreadRegistration(caller);
-        boolean published = false;
+        stateLock.lock();
         try {
-            long now = clock.getAsLong();
+            checkSpreadMutator("Scheduler.registerFrameSpread");
+            long now = sampleClock();
+            checkSpreadMutator("Scheduler.registerFrameSpread");
+            LaneState state = lanes[spec.lane().ordinal()];
             int index = registrationCount;
             SpreadEntry spread = new SpreadEntry(spec, index, state, parts, maxPumps, work, now);
             state.reserveSlicedCapacity(2);
             state.appendSpread(spread);
-            if (!FRAME_SPREAD) {
-                state.slicedWakeNanos = Long.MIN_VALUE;
+            if (pumper == null || !pumper.isAlive()) {
+                pumper = Thread.currentThread();
             }
             enrolledSpread++;
             registrationCount = index + 1;
-            if (firstEnrollment) {
-                publishFirstEnrollment(caller);
-                published = true;
-            }
             return spread;
         } finally {
-            if (firstEnrollment) {
-                ownerEnrolling = false;
-            }
-            leaveOwnerCall(false);
-            if (firstEnrollment && !published) {
-                admission.set(LEGACY);
-            }
+            stateLock.unlock();
         }
     }
 
     // Cancels all jobs matching a name, on all lanes.
     public int cancelAllFor(String owner) {
-        boolean ownerCall = enterMutation(Call.CANCEL_ALL_FOR);
+        stateLock.lock();
         try {
-            reportIfOffThread(Call.CANCEL_ALL_FOR);
+            checkSpreadMutator("Scheduler.cancelAllFor");
             if (owner == null || owner.isBlank()) {
                 return 0;
             }
@@ -533,58 +289,46 @@ public final class Scheduler {
             }
             return stopped;
         } finally {
-            leaveCall(ownerCall, false);
+            stateLock.unlock();
         }
     }
     private static int cancelIn(ArrayList<Entry> entries, String owner) {
         int stopped = 0;
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.get(i);
-            if (e != null && !e.cancelled && owner.equals(e.spec.owner())) {
-                e.cancel();
-                stopped++;
+            if (e != null && (owner == null || owner.equals(e.spec.owner()))) {
+                if (e.cancelLocked()) {
+                    stopped++;
+                }
+                releaseCancelled(e);
             }
         }
         return stopped;
     }
     // Cancels every job on this scheduler.
     public int cancelAll() {
-        boolean ownerCall = enterMutation(Call.CANCEL_ALL);
+        stateLock.lock();
         try {
-            reportIfOffThread(Call.CANCEL_ALL);
+            checkSpreadMutator("Scheduler.cancelAll");
             int stopped = 0;
             for (LaneState state : lanes) {
-                stopped += cancelIn(state.periodic);
-                stopped += cancelIn(state.sliced);
+                stopped += cancelIn(state.periodic, null);
+                stopped += cancelIn(state.sliced, null);
                 stopped += cancelParked(state, null);
-                releaseCancelled(state.periodic);
-                releaseCancelled(state.sliced);
-                for (SpreadEntry e = state.parkedHead; e != null; e = e.parkedNext) {
-                    releaseCancelled(e);
-                }
             }
             return stopped;
         } finally {
-            leaveCall(ownerCall, false);
+            stateLock.unlock();
         }
-    }
-    private static int cancelIn(ArrayList<Entry> entries) {
-        int stopped = 0;
-        for (int i = 0; i < entries.size(); i++) {
-            Entry e = entries.get(i);
-            if (e != null && !e.cancelled) {
-                e.cancel();
-                stopped++;
-            }
-        }
-        return stopped;
     }
     private static int cancelParked(LaneState state, String owner) {
         int stopped = 0;
         for (SpreadEntry e = state.parkedHead; e != null; e = e.parkedNext) {
-            if (!e.cancelled && (owner == null || owner.equals(e.spec.owner()))) {
-                e.cancel();
-                stopped++;
+            if (owner == null || owner.equals(e.spec.owner())) {
+                if (e.cancelLocked()) {
+                    stopped++;
+                }
+                releaseCancelled(e);
             }
         }
         return stopped;
@@ -600,27 +344,26 @@ public final class Scheduler {
     }
 
     private static void releaseCancelled(Entry e) {
-        if (e.cancelled && !e.released) {
-            e.job = null;
-            e.slicedJob = null;
-            e.valuesJob = null;
-            e.valuesStep = null;
-            if (e instanceof SpreadEntry spread) {
-                spread.work = null;
+        if (e.isCancelled() && !e.released) {
+            if (!e.sliced) {
+                e.lane.releasePhase(e.spec);
+                if (!e.mustRun && e.spec.hasDeadline()) {
+                    e.lane.deadlined--;
+                }
             }
             e.released = true;
         }
     }
 
     private Entry newEntry(JobSpec spec, boolean spreadAcrossPumps) {
-        long now = clock.getAsLong();
-        int index = registrationCount++;
+        long now = sampleClock();
+        int index = registrationCount;
         LaneState state = lanes[spec.lane().ordinal()];
         Entry e = new Entry(spec, index, state, !spreadAcrossPumps);
         e.registeredAtNanos = now;
         if (spec.timeBased()) {
             int phase = spreadAcrossPumps ? state.claimTimePhase(spec.periodNanos()) : 0;
-            e.nextDueNanos = plus(now, Stagger.forNanos(phase, spec.periodNanos()));
+            e.nextDueNanos = now + Stagger.forNanos(phase, spec.periodNanos());
         } else {
             long firstPump = state.pumpCount + 1;
             long phaseIndex = spreadAcrossPumps
@@ -631,167 +374,229 @@ public final class Scheduler {
         return e;
     }
     public void pump(Lane lane, long budgetNanos) {
-        boolean ownerCall = enterPump(lane);
+        Thread caller = Thread.currentThread();
+        stateLock.lock();
         try {
-            LaneState state = lanes[lane.ordinal()];
-            long pumpCount = ++state.pumpCount;
-            try {
-                admitFrameSpread(state);
-                pumpLane(state, pumpCount, budgetNanos, ownerCall && ownerPumpDepth == 1);
-            } finally {
-                if (state.deadlineHead != null) {
-                    finishFrameSpreadDeadlines(state);
+            boolean spreadScope = isSpreadScope();
+            if (spreadScope) {
+                for (LaneState current : lanes) {
+                    if (current.pumpingThread == caller) {
+                        throw new IllegalStateException("Frame-spread scheduler call is already in progress");
+                    }
                 }
-                if (state.slicedNeedsCompaction) {
-                    compactSliced(state, false);
+                if (pumper != caller && pumper != null && (pumper.isAlive() || anyLanePumping())) {
+                    throw new IllegalStateException("Scheduler.pump requires the frame-spread owner thread");
                 }
             }
-            reportCostsIfDue(lane, state);
+            if (pumper == null || (!pumper.isAlive() && (!spreadScope || !anyLanePumping()))) {
+                pumper = caller;
+            }
+            LaneState state = lanes[lane.ordinal()];
+            if (state.pumping) {
+                if (state.pumpingThread == caller) {
+                    reportNestedPump(lane);
+                }
+                return;
+            }
+            state.pumping = true;
+            state.pumpingThread = caller;
+            state.spreadPump = spreadScope;
+            try {
+                state.pumpCount++;
+                try {
+                    admitFrameSpread(state);
+                    pumpLane(state, budgetNanos);
+                } finally {
+                    if (state.deadlineHead != null) {
+                        finishFrameSpreadDeadlines(state);
+                    }
+                    if (state.slicedNeedsCompaction) {
+                        compactSliced(state, false);
+                    }
+                }
+                reportCostsIfDue(lane, state);
+            } finally {
+                state.pumpingThread = null;
+                state.pumping = false;
+                state.spreadPump = false;
+            }
         } finally {
-            leaveCall(ownerCall, true);
+            stateLock.unlock();
         }
     }
 
-    private void pumpLane(LaneState state, long pumpCount, long budgetNanos,
-                          boolean markCallback) {
-        long now = clock.getAsLong();
-        int swept = state.cancellations.get();
-        if (swept > 0) {
-            releaseCancelled(state.periodic);
-            releaseCancelled(state.sliced);
-            state.periodic.removeIf(e -> e.released);
-            sweepCancelledSliced(state);
-            state.cancellations.addAndGet(-swept);
-        }
-        ArrayList<Entry> deferrable = state.deferrable;
-        deferrable.clear();
-        boolean scan = state.rescan;
-        boolean expediting = scan;
-        if (scan) {
-            state.rescan = false;
-        }
-        scan |= pumpCount >= state.wakePump || now >= state.wakeNanos;
-        if (expediting) {
-            armExpedited(state, pumpCount, now);
-        }
-        long wakePump = Long.MAX_VALUE;
-        long wakeNanos = Long.MAX_VALUE;
-        long mustRunSpent = 0L;
-        int count = scan ? state.periodic.size() : 0;
-        for (int i = 0; i < count; i++) {
-            Entry e = state.periodic.get(i);
-            if (e.cancelled || e.paused) {
-                continue;
-            }
-            markDue(e, pumpCount, now);
-            if (!e.due) {
-                if (e.timeBased) {
-                    if (e.nextDueNanos < wakeNanos) {
-                        wakeNanos = e.nextDueNanos;
-                    }
-                } else if (e.nextDuePump < wakePump) {
-                    wakePump = e.nextDuePump;
-                }
-                continue;
-            }
-            if (e.mustRun) {
-                long wasAt = now;
-                now = run(e, state, now, budgetNanos - mustRunSpent, markCallback);
-                mustRunSpent += now - wasAt;
-                wakePump = Math.min(wakePump, wakePumpOf(e, pumpCount));
-                wakeNanos = Math.min(wakeNanos, wakeNanosOf(e));
-            } else {
-                deferrable.add(e);
-            }
-        }
-        if (deferrable.size() > 1) {
-            byUrgency.now = now;
-            deferrable.sort(byUrgency);
-        }
-        long budgetSpent = 0L;
-        boolean ranOne = false;
-        for (int i = 0, ends = deferrable.size(); i < ends; i++) {
-            Entry e = deferrable.get(i);
-            if (e.cancelled || e.paused || !e.due) {
-                continue;
-            }
-            if (ranOne && budgetSpent >= budgetNanos) {
-                e.deferrals++;
-                state.deferred++;
-                continue;
-            }
-            long before = clock.getAsLong();
-            long ended = run(e, state, before, budgetNanos - budgetSpent, markCallback);
-            budgetSpent += ended - before;
-            ranOne = true;
-        }
-        budgetSpent = escalateExpired(state, deferrable, budgetNanos, budgetSpent, markCallback);
-        // Folds deferrable entries into the watermark for the next pump.
-        for (int i = 0, ends = deferrable.size(); i < ends; i++) {
-            Entry e = deferrable.get(i);
-            wakePump = Math.min(wakePump, wakePumpOf(e, pumpCount));
-            wakeNanos = Math.min(wakeNanos, wakeNanosOf(e));
-        }
-        if (scan) {
-            state.wakePump = wakePump;
-            state.wakeNanos = wakeNanos;
-        }
-        drainSliced(state, budgetNanos - budgetSpent, markCallback);
-    }
-    // Turns every expedite request into due for the walk below.
-    private static void armExpedited(LaneState state, long pumpCount, long now) {
-        ArrayList<Entry> entries = state.periodic;
-        for (int i = 0, ends = entries.size(); i < ends; i++) {
-            Entry e = entries.get(i);
-            if (!e.expedited) {
-                continue;
-            }
-            e.expedited = false;
-            if (e.cancelled || e.paused) {
-                continue;
-            }
-            if (e.timeBased) {
-                e.nextDueNanos = now;
-            } else {
-                e.nextDuePump = pumpCount;
-            }
-        }
-    }
-    // Earliest pump needing the periodic walk.
-    private static long wakePumpOf(Entry e, long pumpCount) {
-        if (e.cancelled || e.paused) {
-            return Long.MAX_VALUE;
-        }
-        if (e.due) {
-            return pumpCount + 1L;
-        }
-        return e.timeBased ? Long.MAX_VALUE : e.nextDuePump;
-    }
-    // Earliest clock time needing the periodic walk.
-    private static long wakeNanosOf(Entry e) {
-        if (e.cancelled || e.paused || !e.timeBased || e.due) {
-            return Long.MAX_VALUE;
-        }
-        return e.nextDueNanos;
-    }
-    private static void admitFrameSpread(LaneState state) {
-        if (state.listedSpread == 0) {
+    private void pumpLane(LaneState state, long budgetNanos) {
+        int pending = state.pendingPeriodic.size();
+        long now = sampleClock();
+        state.observeTime(now);
+        if (state.pendingPeriodic.isEmpty() && state.periodic.isEmpty()
+                && state.sliced.isEmpty() && state.changedHead == null
+                && state.pumpDue.isEmpty() && state.timeDue.isEmpty() && state.cancellations == 0) {
             return;
         }
-        ArrayList<Entry> entries = state.sliced;
-        for (int i = 0, end = entries.size(); i < end; i++) {
-            if (!(entries.get(i) instanceof SpreadEntry e)) {
-                continue;
+        applyPeriodicRequests(state, now);
+        for (int i = 0; i < pending; i++) {
+            Entry entry = state.pendingPeriodic.get(i);
+            entry.indexed = true;
+            if (!entry.isCancelled() && !entry.isPaused()) {
+                state.schedule(entry);
             }
-            if (!FRAME_SPREAD) {
-                boolean wasReady = e.ready;
-                e.ready = e.active() && !e.cancelled;
-                if (e.ready && !wasReady) {
-                    state.slicedWakeNanos = Long.MIN_VALUE;
+        }
+        if (pending != 0) {
+            ArrayList<Entry> registrations = state.pendingPeriodic;
+            int kept = registrations.size();
+            int remaining = kept - pending;
+            for (int i = 0; i < remaining; i++) {
+                registrations.set(i, registrations.get(i + pending));
+            }
+            for (int i = kept - 1; i >= remaining; i--) {
+                registrations.remove(i);
+            }
+        }
+        sweepCancelled(state);
+        long spent = pumpPeriodic(state, budgetNanos, now);
+        drainSliced(state, budgetNanos - spent);
+    }
+
+    private void sweepCancelled(LaneState state) {
+        int swept = state.cancellations;
+        if (swept == 0) {
+            return;
+        }
+        releaseCancelled(state.periodic);
+        releaseCancelled(state.sliced);
+        state.periodic.removeIf(e -> e.released);
+        sweepCancelledSliced(state);
+        state.cancellations -= swept;
+    }
+
+    private long pumpPeriodic(LaneState state, long budgetNanos, long now) {
+        collectDue(state, now);
+        long spent = 0L;
+        try {
+            while (!state.mustRunReady.isEmpty()) {
+                Entry entry = state.mustRunReady.remove();
+                if (entry.due && !entry.isCancelled() && !entry.isPaused()) {
+                    long counted = state.callbackNanos;
+                    now = run(entry, state, now, budgetNanos - spent, true);
+                    spent += state.callbackNanos - counted;
+                    refreshDue(state, now);
                 }
+            }
+            ArrayList<Entry> deferrable = state.deferrable;
+            if (deferrable.size() > 1) {
+                byUrgency.now = now;
+                deferrable.sort(byUrgency);
+            }
+            boolean ranOne = false;
+            for (int i = 0, end = deferrable.size(); i < end; i++) {
+                Entry entry = deferrable.get(i);
+                if (entry.isCancelled() || entry.isPaused() || !entry.due) {
+                    continue;
+                }
+                if (ranOne && spent >= budgetNanos) {
+                    Entry.DEFERRALS.setRelease(entry, entry.deferrals + 1L);
+                    state.deferred++;
+                    continue;
+                }
+                long before = state.callbackNanos;
+                now = run(entry, state, now, Math.max(0L, budgetNanos - spent), false);
+                spent += state.callbackNanos - before;
+                applyPeriodicRequests(state, now);
+                ranOne = true;
+            }
+            return escalateExpired(state, deferrable, budgetNanos, spent, now);
+        } finally {
+            for (int i = 0, end = state.collected.size(); i < end; i++) {
+                Entry entry = state.collected.get(i);
+                if (!entry.isCancelled() && !entry.isPaused()) {
+                    state.schedule(entry);
+                }
+            }
+            state.collected.clear();
+            state.deferrable.clear();
+            state.mustRunReady.clear();
+        }
+    }
+
+    private static void refreshDue(LaneState state, long now) {
+        state.observeTime(now);
+        applyPeriodicRequests(state, now);
+        collectDue(state, now);
+    }
+
+    private static void collectDue(LaneState state, long now) {
+        collectDue(state, state.pumpDue, state.pumpCount, 0L, now);
+        collectDue(state, state.timeDue, now, state.epochOf(now), now);
+    }
+
+    private static void collectDue(LaneState state, DueHeap heap, long due,
+                                   long epoch, long now) {
+        while (!heap.isEmpty()) {
+            DueNode head = heap.peek();
+            Entry entry = head.entry;
+            if (head.version != entry.dueVersion) {
+                heap.remove();
+                state.staleDue--;
                 continue;
             }
-            e.ready = e.active() && !e.cancelled && !e.paused;
+            if (head.epoch > epoch || (head.epoch == epoch && Long.compareUnsigned(head.at, due) > 0)) {
+                break;
+            }
+            heap.remove();
+            head.queued = false;
+            if (entry.isCancelled() || !entry.tollPause()) {
+                continue;
+            }
+            if (!entry.due) {
+                entry.due = true;
+                entry.dueSinceNanos = now;
+            }
+            entry.collectedPump = state.pumpCount;
+            state.collected.add(entry);
+            if (entry.mustRun) {
+                state.mustRunReady.add(entry);
+            } else {
+                state.deferrable.add(entry);
+            }
+        }
+    }
+
+    private static void applyPeriodicRequests(LaneState state, long now) {
+        while (state.changedHead != null) {
+            Entry entry = state.changedHead;
+            state.changedHead = entry.changedNext;
+            entry.changedNext = null;
+            entry.queuedChange = false;
+            state.invalidate(entry);
+            if (entry.isCancelled()) {
+                continue;
+            }
+            entry.applyRetime();
+            if (entry.hasRequest(Entry.EXPEDITED)) {
+                entry.clearRequest(Entry.EXPEDITED);
+                if (!entry.isPaused()) {
+                    if (entry.timeBased) {
+                        entry.nextDueNanos = now;
+                    } else {
+                        entry.nextDuePump = state.pumpCount;
+                    }
+                }
+            }
+            if (entry.indexed && entry.collectedPump != state.pumpCount && !entry.isPaused()) {
+                state.schedule(entry);
+            }
+        }
+        if (state.staleDue > 32 && state.staleDue > state.periodic.size()) {
+            state.pumpDue.removeStale();
+            state.timeDue.removeStale();
+            state.staleDue = 0;
+        }
+    }
+
+    private static void admitFrameSpread(LaneState state) {
+        for (SpreadEntry e = state.spreadHead; e != null; e = e.spreadNext) {
+            e.ready = e.active() && !e.isCancelled() && !e.isPaused();
             if (!e.ready || e.eligiblePumps == e.maxPumps) {
                 continue;
             }
@@ -800,7 +605,17 @@ public final class Scheduler {
                 owner.frameSpreadEngaged = plus(owner.frameSpreadEngaged, 1L);
             }
             int age = ++e.eligiblePumps;
-            e.target = (int) (((long) age * e.parts + e.phase) / e.maxPumps);
+            if (e.parts <= e.maxPumps) {
+                int carry = e.phase - (e.maxPumps - e.parts);
+                if (carry >= 0) {
+                    e.target++;
+                    e.phase = carry;
+                } else {
+                    e.phase = carry + e.maxPumps;
+                }
+            } else {
+                e.target = (int) (((long) age * e.parts + e.phase) / e.maxPumps);
+            }
             if (age == e.maxPumps) {
                 if (state.deadlineTail == null) {
                     state.deadlineHead = e;
@@ -817,7 +632,7 @@ public final class Scheduler {
             SpreadEntry e = state.deadlineHead;
             state.deadlineHead = e.deadlineNext;
             e.deadlineNext = null;
-            if (e.active() && e.eligiblePumps == e.maxPumps && !e.cancelled) {
+            if (e.active() && e.eligiblePumps == e.maxPumps && !e.isCancelled()) {
                 e.late = true;
                 frameSpreadLate = plus(frameSpreadLate, 1L);
                 state.appendDebt(e);
@@ -834,11 +649,11 @@ public final class Scheduler {
         }
         for (SpreadEntry e = state.parkedHead; e != null; ) {
             SpreadEntry next = e.parkedNext;
-            if (e.cancelled) {
+            if (e.isCancelled()) {
                 releaseCancelled(e);
                 state.unlinkParked(e);
                 enrolledSpread--;
-                state.slicedWakeNanos = Long.MIN_VALUE;
+                state.resetSlicedWake();
             }
             e = next;
         }
@@ -859,7 +674,7 @@ public final class Scheduler {
             if (sweepCancelled && e.released) {
                 if (e instanceof SpreadEntry spread) {
                     state.unlinkDebt(spread);
-                    state.listedSpread--;
+                    state.unlinkListedSpread(spread);
                     spread.slicedIndex = -1;
                     enrolledSpread--;
                 }
@@ -885,13 +700,13 @@ public final class Scheduler {
                 entries.remove(i);
             }
             state.slicedCursor = successor < 0 ? 0 : successor;
-            state.slicedWakeNanos = Long.MIN_VALUE;
+            state.resetSlicedWake();
         }
         state.slicedTombstones = 0;
         state.slicedNeedsCompaction = false;
     }
 
-    private void drainSliced(LaneState state, long budget, boolean markCallback) {
+    private void drainSliced(LaneState state, long budget) {
         long remaining = budget;
         int size = state.sliced.size();
         int skipped = 0;
@@ -907,7 +722,7 @@ public final class Scheduler {
                     at = 0;
                 }
                 SpreadEntry spread = e instanceof SpreadEntry part ? part : null;
-                if (e == null || e.cancelled || e.paused || e.failedOnPump == pumpCount
+                if (e == null || e.isCancelled() || e.isPaused() || e.failedOnPump == pumpCount
                         || e.yieldedOnPump == pumpCount
                         || (spread != null && !spread.readyForBudget())) {
                     if (++skipped >= size) {
@@ -917,8 +732,8 @@ public final class Scheduler {
                 }
                 long before = 0L;
                 if (spread != null) {
-                    before = clock.getAsLong();
-                    if (spread.cancelled || spread.paused) {
+                    before = sampleClock();
+                    if (spread.isCancelled() || spread.isPaused()) {
                         if (++skipped >= size) {
                             break;
                         }
@@ -928,58 +743,109 @@ public final class Scheduler {
                 skipped = 0;
                 steps++;
                 remaining -= spread == null
-                        ? step(e, state, remaining, markCallback)
-                        : stepSpread(spread, state, remaining, before, markCallback);
+                        ? step(e, state, remaining)
+                        : stepSpread(spread, state, remaining, before);
             }
             state.slicedCursor += advance;
-            freeChunkForStarvedSliced(state, markCallback);
+            freeChunkForStarvedSliced(state);
         } finally {
             if (state.slicedNeedsCompaction) {
                 state.slicedCursor = at;
             }
         }
     }
-    private long step(Entry e, LaneState state, long remainingNanos, boolean markCallback) {
+    private long step(Entry e, LaneState state, long remainingNanos) {
         long pumpCount = state.pumpCount;
-        long before = clock.getAsLong();
-        return step(e, state, remainingNanos, markCallback, pumpCount, before);
+        long before = sampleClock();
+        return step(e, state, remainingNanos, pumpCount, before);
     }
 
-    private long step(Entry e, LaneState state, long remainingNanos, boolean markCallback,
+    private long step(Entry e, LaneState state, long remainingNanos,
                       long pumpCount, long before) {
+        SlicedJob slicedJob;
+        ValuesStep valuesStep;
+        Tick tick;
+        long since;
+        long pumps;
+        long runIndex;
+        boolean catchUp;
+        long sampleBefore = before;
+        long seenEpoch = 0L;
+        boolean freshSample = false;
+        boolean resample = false;
+        int retries = 0;
+        for (;;) {
+            if (resample) {
+                sampleBefore = sampleClock();
+                freshSample = true;
+                resample = false;
+            }
+            e.applyRetime();
+            slicedJob = e.slicedJob;
+            valuesStep = e.valuesStep;
+            if (e.isCancelled() || (slicedJob == null && valuesStep == null)) {
+                return 0L;
+            }
+            if (e.isPaused()) {
+                e.yieldedOnPump = pumpCount;
+                return 0L;
+            }
+            if ((e.hasRequest(Entry.RESUMED) || e.resumedSinceRun)
+                    && (!freshSample || e.pauseEpoch != seenEpoch)) {
+                if (retries++ >= MAX_PAUSE_RESAMPLES) {
+                    e.yieldedOnPump = pumpCount;
+                    return 0L;
+                }
+                seenEpoch = e.pauseEpoch;
+                resample = true;
+                continue;
+            }
+            if (!e.tollPause()) {
+                e.yieldedOnPump = pumpCount;
+                return 0L;
+            }
+            if (valuesStep == null) {
+                tick = tickFor(e, sampleBefore, pumpCount, remainingNanos);
+                since = 0L;
+                pumps = 0L;
+                runIndex = 0L;
+                catchUp = false;
+            } else {
+                tick = null;
+                boolean first = firstAttempt(e);
+                since = elapsedNanos(e, sampleBefore, first);
+                pumps = pumpsSince(e, pumpCount, first);
+                runIndex = e.cleanRuns;
+                catchUp = isCatchUp(e, first, since, pumps, runIndex);
+            }
+            e.markRunStarted(sampleBefore, pumpCount);
+            break;
+        }
         Step said;
         try {
-            if (markCallback) {
-                ownerCallback = true;
+            if (valuesStep != null) {
+                TICK_VALUES.setRelease(this, tickValuesEngaged + 1L);
             }
+            stateLock.unlock();
             try {
-                ValuesStep valuesStep = e.valuesStep;
                 if (valuesStep == null) {
-                    said = e.slicedJob.step(tickFor(e, before, pumpCount, remainingNanos));
+                    said = slicedJob.step(tick);
                 } else {
-                    boolean first = firstAttempt(e);
-                    long since = elapsedNanos(e, before, first);
-                    long pumps = pumpsSince(e, pumpCount, first);
-                    long runIndex = e.cleanRuns;
-                    boolean catchUp = isCatchUp(e, first, since, pumps, runIndex);
-                    tickValuesEngaged++;
                     said = valuesStep.step(since, pumps, catchUp, remainingNanos, runIndex);
                 }
             } finally {
-                if (markCallback) {
-                    ownerCallback = false;
-                }
+                stateLock.lock();
             }
             if (said == null) {
                 // Null result counts as YIELD.
                 said = Step.YIELD;
             }
-            e.recordCleanRun(before);
+            e.recordCleanRun(sampleBefore);
         } catch (Throwable crashed) {
             e.failedOnPump = pumpCount;
             said = recordFailure(e, crashed) ? Step.DONE : Step.YIELD;
         }
-        long cost = finishSliceStep(e, state, remainingNanos, before, pumpCount);
+        long cost = finishSliceStep(e, state, remainingNanos, sampleBefore);
         if (said == Step.DONE) {
             e.cancel();
         } else if (said == Step.YIELD) {
@@ -987,28 +853,55 @@ public final class Scheduler {
         }
         return cost;
     }
-    private long stepSpread(SpreadEntry e, LaneState state, long remainingNanos, long before,
-                            boolean markCallback) {
+    private long stepSpread(SpreadEntry e, LaneState state, long remainingNanos, long before) {
         long pumpCount = state.pumpCount;
-        e.inCallback = true;
+        FramePart work;
+        long sampleBefore = before;
+        long seenEpoch = 0L;
+        boolean freshSample = false;
+        boolean resample = false;
+        int retries = 0;
+        for (;;) {
+            if (resample) {
+                sampleBefore = sampleClock();
+                freshSample = true;
+                resample = false;
+            }
+            ((Entry) e).applyRetime();
+            work = e.work;
+            if (e.isCancelled() || work == null || e.isPaused()) {
+                return 0L;
+            }
+            if ((e.hasRequest(Entry.RESUMED) || e.resumedSinceRun)
+                    && (!freshSample || e.pauseEpoch != seenEpoch)) {
+                if (retries++ >= MAX_PAUSE_RESAMPLES) {
+                    e.yieldedOnPump = pumpCount;
+                    return 0L;
+                }
+                seenEpoch = e.pauseEpoch;
+                resample = true;
+                continue;
+            }
+            if (!e.tollPause()) {
+                return 0L;
+            }
+            e.markRunStarted(sampleBefore, pumpCount);
+            e.inCallback = true;
+            break;
+        }
         try {
             try {
                 boolean committed;
-                if (markCallback) {
-                    ownerCallback = true;
-                }
+                int part = e.nextPart;
+                stateLock.unlock();
                 try {
-                    committed = e.work.tryRun(e.nextPart);
+                    committed = work.tryRun(part);
                 } finally {
-                    if (markCallback) {
-                        ownerCallback = false;
-                    }
+                    stateLock.lock();
                 }
                 if (committed) {
                     e.nextPart++;
-                    if (FRAME_SPREAD) {
-                        frameSpreadCompletedParts = plus(frameSpreadCompletedParts, 1L);
-                    }
+                    frameSpreadCompletedParts = plus(frameSpreadCompletedParts, 1L);
                     if (e.nextPart == e.parts) {
                         e.dormant = true;
                         state.slicedNeedsCompaction = true;
@@ -1017,35 +910,32 @@ public final class Scheduler {
                 } else {
                     e.yieldedOnPump = pumpCount;
                 }
-                e.recordCleanRun(before);
+                e.recordCleanRun(sampleBefore);
             } catch (Throwable crashed) {
                 e.failedOnPump = pumpCount;
                 recordFailure(e, crashed);
             }
-            return finishSliceStep(e, state, remainingNanos, before, pumpCount);
+            return finishSliceStep(e, state, remainingNanos, sampleBefore);
         } finally {
             e.inCallback = false;
         }
     }
 
-    private long finishSliceStep(Entry e, LaneState state, long remainingNanos, long before,
-                                 long pumpCount) {
-        long cost = clock.getAsLong() - before;
+    private long finishSliceStep(Entry e, LaneState state, long remainingNanos, long before) {
+        long cost = sampleClock() - before;
         e.recordCost(cost, remainingNanos);
-        e.lastRunNanos = before;
-        e.lastRunPump = pumpCount;
         state.ran++;
         state.callbackNanos += cost;
         return cost;
     }
 
-    private void freeChunkForStarvedSliced(LaneState state, boolean markCallback) {
+    private void freeChunkForStarvedSliced(LaneState state) {
         Entry legacy = mostOverdueSliced(state);
-        SpreadEntry debt = FRAME_SPREAD ? firstEligibleDebt(state) : null;
+        SpreadEntry debt = firstEligibleDebt(state);
         if (debt != null && (legacy == null || state.spreadFreeTurn)
-                && grantFreeSpread(state, debt, markCallback)) {
+                && grantFreeSpread(state, debt)) {
             state.unlinkDebt(debt);
-            if (debt.active() && !debt.cancelled) {
+            if (debt.active() && !debt.isCancelled()) {
                 state.appendDebt(debt);
             }
             if (legacy != null) {
@@ -1053,28 +943,26 @@ public final class Scheduler {
             }
             return;
         }
-        if (legacy instanceof SpreadEntry spread) {
-            grantFreeSpread(state, spread, markCallback);
-        } else if (legacy != null && grantFreeLegacy(state, legacy, markCallback) && debt != null) {
+        if (legacy != null && grantFreeLegacy(state, legacy) && debt != null) {
             state.spreadFreeTurn = true;
         }
     }
 
-    private boolean grantFreeLegacy(LaneState state, Entry e, boolean markCallback) {
-        if (markCallback && ownerStrict) {
-            if (e.cancelled || e.paused) {
+    private boolean grantFreeLegacy(LaneState state, Entry e) {
+        if (enrolledSpread != 0) {
+            if (e.isCancelled() || e.isPaused()) {
                 return false;
             }
             long pumpCount = state.pumpCount;
-            long before = clock.getAsLong();
-            if (e.cancelled || e.paused) {
+            long before = sampleClock();
+            if (e.isCancelled() || e.isPaused()) {
                 return false;
             }
             state.freeChunks++;
-            step(e, state, 0L, markCallback, pumpCount, before);
+            step(e, state, 0L, pumpCount, before);
         } else {
             state.freeChunks++;
-            step(e, state, 0L, markCallback);
+            step(e, state, 0L);
         }
         return true;
     }
@@ -1089,28 +977,29 @@ public final class Scheduler {
     }
 
     private static boolean readyForFreeSpread(SpreadEntry e, long pumpCount) {
-        return e.ready && e.active() && !e.cancelled && !e.paused
+        return e.ready && e.active() && !e.isCancelled() && !e.isPaused()
                 && e.lastRunPump != pumpCount && e.failedOnPump != pumpCount
                 && e.yieldedOnPump != pumpCount;
     }
 
-    private boolean grantFreeSpread(LaneState state, SpreadEntry e, boolean markCallback) {
-        long before = clock.getAsLong();
+    private boolean grantFreeSpread(LaneState state, SpreadEntry e) {
+        long before = sampleClock();
         if (!readyForFreeSpread(e, state.pumpCount)) {
             return false;
         }
         state.freeChunks++;
-        stepSpread(e, state, 0L, before, markCallback);
+        stepSpread(e, state, 0L, before);
         return true;
     }
 
     private Entry mostOverdueSliced(LaneState state) {
         int size = state.sliced.size();
-        if (size == 0 || (FRAME_SPREAD && size - state.slicedTombstones == state.listedSpread)) {
+        if (size == 0 || size - state.slicedTombstones == state.listedSpread) {
             return null;
         }
-        long now = clock.getAsLong();
-        if (now < state.slicedWakeNanos) {
+        long now = sampleClock();
+        if (!state.consumeSlicedRescan()
+                && (!state.slicedWakeNanosArmed || now - state.slicedWakeNanos < 0L)) {
             return null;
         }
         Entry worst = null;
@@ -1118,19 +1007,19 @@ public final class Scheduler {
         long wake = Long.MAX_VALUE;
         for (int i = 0; i < size; i++) {
             Entry e = state.sliced.get(i);
-            if (e == null || e.cancelled) {
+            if (e == null || e.isCancelled()) {
                 continue;
             }
-            if (e.paused || (e instanceof SpreadEntry spread
-                    && (FRAME_SPREAD || !spread.ready || !spread.active()))) {
+            if (e.isPaused() || e instanceof SpreadEntry) {
                 continue;
             }
-            long since = e.lastRunPump == 0L ? e.registeredAtNanos : e.lastRunNanos;
+            if (e.hasRequest(Entry.RESUMED) && !e.tollPause()) {
+                continue;
+            }
+            long since = (e.lastRunPump == 0L ? e.registeredAtNanos : e.lastRunNanos) + e.pausedNanosSinceRun;
             long deadline = e.spec.starvationNanos();
-            long eligibleAt = plus(since, deadline);
-            if (eligibleAt < wake) {
-                wake = eligibleAt;
-            }
+            long delay = since + deadline - now;
+            wake = Math.min(wake, delay);
             if (e.lastRunPump == state.pumpCount || e.failedOnPump == state.pumpCount) {
                 continue;
             }
@@ -1144,11 +1033,15 @@ public final class Scheduler {
             }
         }
         if (worst == null) {
-            state.slicedWakeNanos = wake;
+            state.slicedWakeNanosArmed = wake != Long.MAX_VALUE;
+            state.slicedWakeNanos = state.slicedWakeNanosArmed ? now + wake : Long.MAX_VALUE;
+        } else {
+            state.slicedRescan = true;
         }
         return worst;
     }
     private static final int MAX_SLICE_STEPS_PER_PUMP = 4096;
+    private static final int MAX_PAUSE_RESAMPLES = 4;
     // Negative sentinel for not overdue.
     private static final long NOT_OVERDUE = -1L;
     // Returns overdue time in nanoseconds.
@@ -1176,16 +1069,17 @@ public final class Scheduler {
     }
     // Runs expired deferrable jobs outside the budget.
     private long escalateExpired(LaneState state, ArrayList<Entry> deferrable,
-                                 long budgetNanos, long spent, boolean markCallback) {
+                                 long budgetNanos, long spent, long now) {
         if (state.deadlined == 0) {
             return spent;
         }
         int ends = deferrable.size();
-        long now = clock.getAsLong();
+        long pumpCount = state.pumpCount;
         // Backlog is recomputed every pump, before any grants.
         int backlog = 0;
         for (int i = 0; i < ends; i++) {
-            if (escalationOverdue(deferrable.get(i), now) != NOT_OVERDUE) {
+            Entry e = deferrable.get(i);
+            if (eligibleForEscalation(e, pumpCount) && escalationOverdue(e, now) != NOT_OVERDUE) {
                 backlog++;
             }
         }
@@ -1198,8 +1092,7 @@ public final class Scheduler {
             long mostOverdue = 0L;
             for (int i = 0; i < ends; i++) {
                 Entry e = deferrable.get(i);
-                // Skips cancelled, paused, not due, or already run this pump.
-                if (e.cancelled || e.paused || !e.due || e.lastRunPump == state.pumpCount) {
+                if (!eligibleForEscalation(e, pumpCount)) {
                     continue;
                 }
                 long overdue = escalationOverdue(e, now);
@@ -1216,13 +1109,17 @@ public final class Scheduler {
                 break;
             }
             // Uses the returned time as the next now.
-            long wasAt = now;
-            now = run(worst, state, now, budgetNanos - spent, markCallback);
-            long cost = now - wasAt;
+            long before = state.callbackNanos;
+            now = run(worst, state, now, budgetNanos - spent, true);
+            long cost = state.callbackNanos - before;
+            applyPeriodicRequests(state, now);
             spent += cost;
             recordEscalation(worst, budgetNanos > 0L && cost > budgetNanos);
         }
         return spent;
+    }
+    private static boolean eligibleForEscalation(Entry e, long pumpCount) {
+        return !e.isCancelled() && !e.isPaused() && e.due && e.lastRunPump != pumpCount;
     }
     // Counts escalations; reports once at the overrun cap.
     private void recordEscalation(Entry e, boolean tookTheLaneOverBudget) {
@@ -1233,7 +1130,7 @@ public final class Scheduler {
         if (++e.consecutiveEscalationOverruns != MAX_CONSECUTIVE_FAILURES) {
             return;
         }
-        CoreLog.error("Sandpaper job '" + e.spec.label() + "' reached its overrun cap on"
+        logError("Sandpaper job '" + e.spec.label() + "' reached its overrun cap on"
                 + " lane " + e.spec.lane() + ". Its declared deadline of "
                 + (e.spec.deadlineNanos() / 1_000_000L) + " ms was missed "
                 + MAX_CONSECUTIVE_FAILURES + " times."
@@ -1245,81 +1142,74 @@ public final class Scheduler {
                                 + " ")
                 + "Optimise the code or re-slice it into smaller steps.", null);
     }
-    private void markDue(Entry e, long pumpCount, long now) {
-        long pausedAt = e.pausedAtNanos;
-        if (pausedAt != Long.MIN_VALUE) {
-            e.pausedAtNanos = Long.MIN_VALUE;
-            long pausedForNanos = now - pausedAt;
-            if (e.due) {
-                e.dueSinceNanos = plus(e.dueSinceNanos, pausedForNanos);
-            }
-            e.pausedNanosSinceRun = plus(e.pausedNanosSinceRun, pausedForNanos);
-        }
-        if (e.due) {
-            return;
-        }
-        boolean nowDue = e.timeBased ? now >= e.nextDueNanos : pumpCount >= e.nextDuePump;
-        if (nowDue) {
-            e.due = true;
-            e.dueSinceNanos = now;
-        }
-    }
-    // Returns the time after running.
-    private long run(Entry e, LaneState state, long now, long remainingNanos,
-                     boolean markCallback) {
+    private long run(Entry e, LaneState state, long now, long remainingNanos, boolean reuseNow) {
+        long sampleNow = now;
+        long before;
+        // The lane cannot pump again until this run returns.
         long pumpCount = state.pumpCount;
+        for (int retries = 0; ; retries++) {
+            long seenEpoch = e.pauseEpoch;
+            before = sampleClock();
+            state.observeTime(before);
+            applyPeriodicRequests(state, before);
+            if (e.isCancelled() || e.isPaused() || !e.due) {
+                return before;
+            }
+            if (e.pauseEpoch != seenEpoch && retries < MAX_PAUSE_RESAMPLES) {
+                continue;
+            }
+            if (e.pauseEpoch != seenEpoch) {
+                return before;
+            }
+            if (!reuseNow || e.hasRequest(Entry.RESUMED) || e.resumedSinceRun) {
+                sampleNow = before;
+            }
+            break;
+        }
+        e.tollPause();
+        Job job = e.job;
         ValuesJob valuesJob = e.valuesJob;
-        Tick tick;
-        long since;
-        long pumps;
-        boolean catchUp;
-        long runIndex;
+        e.due = false;
+        e.dueSinceNanos = 0L;
+        Tick tick = null;
+        long since = 0L;
+        long pumps = 0L;
+        long runIndex = 0L;
+        boolean catchUp = false;
         if (valuesJob == null) {
-            tick = tickFor(e, now, pumpCount, remainingNanos);
-            since = 0L;
-            pumps = 0L;
-            catchUp = false;
-            runIndex = 0L;
+            tick = tickFor(e, sampleNow, pumpCount, remainingNanos);
         } else {
-            tick = null;
             boolean first = firstAttempt(e);
-            since = elapsedNanos(e, now, first);
+            since = elapsedNanos(e, sampleNow, first);
             pumps = pumpsSince(e, pumpCount, first);
             runIndex = e.cleanRuns;
             catchUp = isCatchUp(e, first, since, pumps, runIndex);
+            TICK_VALUES.setRelease(this, tickValuesEngaged + 1L);
         }
-        long before = clock.getAsLong();
+        e.markRunStarted(sampleNow, pumpCount);
         long ended;
         try {
-            if (markCallback) {
-                ownerCallback = true;
-            }
+            stateLock.unlock();
             try {
                 if (valuesJob == null) {
-                    e.job.run(tick);
+                    job.run(tick);
                 } else {
-                    tickValuesEngaged++;
                     valuesJob.run(since, pumps, catchUp, remainingNanos, runIndex);
                 }
             } finally {
-                if (markCallback) {
-                    ownerCallback = false;
-                }
+                stateLock.lock();
             }
-            e.recordCleanRun(now);
+            e.recordCleanRun(sampleNow);
         } catch (Throwable crashed) {
             recordFailure(e, crashed);
         } finally {
-            ended = clock.getAsLong();
+            ended = sampleClock();
+            state.observeTime(ended);
+            e.applyRetime();
             e.recordCost(ended - before, remainingNanos);
             state.callbackNanos += ended - before;
-            e.due = false;
-            e.dueSinceNanos = 0L;
-            e.lastRunNanos = now;
-            e.lastRunPump = pumpCount;
-            e.pausedNanosSinceRun = 0L;
             if (e.timeBased) {
-                e.nextDueNanos = plus(now, e.periodNanos);
+                e.nextDueNanos = sampleNow + e.periodNanos;
             } else {
                 e.nextDuePump = plus(pumpCount, e.periodPumps);
             }
@@ -1327,23 +1217,43 @@ public final class Scheduler {
         }
         return ended;
     }
+
     private boolean recordFailure(Entry e, Throwable crashed) {
+        if (e.consecutiveFailures == MAX_CONSECUTIVE_FAILURES) {
+            return e.isCancelled();
+        }
         int strikes = ++e.consecutiveFailures;
+        FailureLimiter limiter = e.failureLimiter;
+        if (limiter == null) {
+            limiter = new FailureLimiter("Sandpaper job '" + e.spec.label()
+                    + "' on lane " + e.spec.lane());
+            e.failureLimiter = limiter;
+        }
+        long verdict = limiter.admit(sampleClock());
         if (strikes < MAX_CONSECUTIVE_FAILURES) {
-            CoreLog.error("Sandpaper job '" + e.spec.label() + "' threw on lane "
-                    + e.spec.lane() + "; the rest of the pump carries on", crashed);
+            String line = "Sandpaper job '" + e.spec.label() + "' threw on lane "
+                    + e.spec.lane() + "; the rest of the pump carries on";
+            if (verdict == 0L) {
+                logError(line, crashed);
+            } else if (verdict > 0L) {
+                logError(limiter.key() + ": " + verdict + " more in the last 60 s; latest: "
+                        + line, crashed);
+            }
             return false;
         }
         if (e.neverDrop) {
-            if (strikes == MAX_CONSECUTIVE_FAILURES) {
-                CoreLog.error("Sandpaper job '" + e.spec.label() + "' threw " + strikes
-                        + " times on lane " + e.spec.lane() + ". Kept; not reported again"
-                        + " until it runs clean", crashed);
+            if (verdict >= 0L) {
+                String line = "Sandpaper job '" + e.spec.label() + "' threw " + strikes
+                        + " times on lane " + e.spec.lane()
+                        + ". Kept; one line a minute until it runs clean";
+                logError(verdict == 0L ? line
+                        : limiter.key() + ": " + verdict + " more in the last 60 s; latest: " + line,
+                        crashed);
             }
             return false;
         }
         e.cancel();
-        CoreLog.error("Sandpaper job '" + e.spec.label() + "' threw " + strikes
+        logError("Sandpaper job '" + e.spec.label() + "' threw " + strikes
                 + " times on lane " + e.spec.lane() + " and has been dropped", crashed);
         return true;
     }
@@ -1373,7 +1283,7 @@ public final class Scheduler {
         return e.lastRunPump == 0L;
     }
     private static long elapsedNanos(Entry e, long now, boolean first) {
-        return first ? 0L : now - e.lastRunNanos - e.pausedNanosSinceRun;
+        return first ? 0L : Math.max(0L, Math.max(0L, now - e.lastRunNanos) - e.pausedNanosSinceRun);
     }
     private static long pumpsSince(Entry e, long pumpCount, boolean first) {
         return first ? 0L : pumpCount - e.lastRunPump;
@@ -1387,29 +1297,75 @@ public final class Scheduler {
                            long freeChunks, long callbackNanos) {
     }
     public LaneStats stats(Lane lane) {
-        reportIfOffThread(Call.STATS);
-        LaneState s = lanes[lane.ordinal()];
-        return new LaneStats(s.pumpCount, s.ran, s.deferred, s.periodic.size(), s.slicedCount(),
-                s.freeChunks, s.callbackNanos);
+        stateLock.lock();
+        try {
+            LaneState state = lanes[lane.ordinal()];
+            return new LaneStats(state.pumpCount, state.ran, state.deferred, state.periodic.size(),
+                    state.slicedCount(), state.freeChunks, state.callbackNanos);
+        } finally {
+            stateLock.unlock();
+        }
     }
-    // Counts direct values callbacks across all lanes.
+
+    @FunctionalInterface
+    public interface LaneStatsSink {
+        void accept(long pumps, long ran, long deferred, int periodic, int sliced,
+                    long freeChunks, long callbackNanos);
+    }
+
+    public void readStats(Lane lane, LaneStatsSink sink) {
+        long pumps;
+        long ran;
+        long deferred;
+        int periodic;
+        int sliced;
+        long freeChunks;
+        long callbackNanos;
+        stateLock.lock();
+        try {
+            LaneState state = lanes[lane.ordinal()];
+            pumps = state.pumpCount;
+            ran = state.ran;
+            deferred = state.deferred;
+            periodic = state.periodic.size();
+            sliced = state.slicedCount();
+            freeChunks = state.freeChunks;
+            callbackNanos = state.callbackNanos;
+        } finally {
+            stateLock.unlock();
+        }
+        sink.accept(pumps, ran, deferred, periodic, sliced, freeChunks, callbackNanos);
+    }
+
     public long tickValuesEngaged() {
-        reportIfOffThread(Call.TICK_VALUES_ENGAGED);
         return tickValuesEngaged;
     }
-    /** Counts batches whose pacing has been evaluated. */
+
     public long frameSpreadEngaged() {
-        return checkSpreadOwner("Scheduler.frameSpreadEngaged") ? frameSpreadEngaged : 0L;
+        stateLock.lock();
+        try {
+            return checkSpreadOwner("Scheduler.frameSpreadEngaged") ? frameSpreadEngaged : 0L;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
-    /** Counts batch deadlines missed on all lanes. */
     public long frameSpreadLate() {
-        return checkSpreadOwner("Scheduler.frameSpreadLate") ? frameSpreadLate : 0L;
+        stateLock.lock();
+        try {
+            return checkSpreadOwner("Scheduler.frameSpreadLate") ? frameSpreadLate : 0L;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
-    /** Counts parts committed with pacing enabled. */
     public long frameSpreadCompletedParts() {
-        return checkSpreadOwner("Scheduler.frameSpreadCompletedParts") ? frameSpreadCompletedParts : 0L;
+        stateLock.lock();
+        try {
+            return checkSpreadOwner("Scheduler.frameSpreadCompletedParts") ? frameSpreadCompletedParts : 0L;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     private static final long COST_REPORT_PERIOD_NANOS = 5_000_000_000L;
@@ -1418,12 +1374,13 @@ public final class Scheduler {
         if (!CoreLog.isVerbose()) {
             return;
         }
-        long now = clock.getAsLong();
-        if (now < state.nextCostReportNanos) {
+        long now = sampleClock();
+        if (state.costReportArmed && now - state.nextCostReportNanos < 0L) {
             return;
         }
-        state.nextCostReportNanos = plus(now, COST_REPORT_PERIOD_NANOS);
-        CoreLog.verbose(String.format(Locale.ROOT,
+        state.costReportArmed = true;
+        state.nextCostReportNanos = now + COST_REPORT_PERIOD_NANOS;
+        logVerbose(String.format(Locale.ROOT,
                 "%s cost table: pump %d, %d periodic, %d sliced; lane totals ran %d,"
                         + " deferred %d, free chunks %d",
                 lane, state.pumpCount, state.periodic.size(), state.slicedCount(),
@@ -1438,13 +1395,13 @@ public final class Scheduler {
         }
         int entries = state.periodic.size() + state.slicedCount();
         if (shown < entries) {
-            CoreLog.verbose(String.format(Locale.ROOT,
+            logVerbose(String.format(Locale.ROOT,
                     "%s cost table: %d further job(s) not listed; this table stops at %d"
                             + " rows a lane.",
                     lane, entries - shown, MAX_COST_ROWS_PER_LANE));
         }
     }
-    private static int reportCostRows(Lane lane, ArrayList<Entry> entries, boolean sliced,
+    private int reportCostRows(Lane lane, ArrayList<Entry> entries, boolean sliced,
                                       int shown) {
         String kind = sliced ? "sliced" : "periodic";
         for (int i = 0; i < entries.size() && shown < MAX_COST_ROWS_PER_LANE; i++) {
@@ -1457,8 +1414,8 @@ public final class Scheduler {
         return shown;
     }
 
-    private static void reportCostRow(Lane lane, Entry e, String kind) {
-        CoreLog.verbose(String.format(Locale.ROOT,
+    private void reportCostRow(Lane lane, Entry e, String kind) {
+        logVerbose(String.format(Locale.ROOT,
                 "%s #%d %s (%s) runs %d avg %dus peak %dus%s def %d over %d%s",
                 lane, e.index, e.costName, kind, e.runs,
                 e.costEmaNanos / 1_000L, e.peakCostNanos / 1_000L,
@@ -1477,20 +1434,181 @@ public final class Scheduler {
                 : " dl NONE";
     }
     private static String conditionOf(Entry e) {
-        if (e.cancelled) {
+        if (e.isCancelled()) {
             return " CANCELLED";
         }
-        if (e.paused) {
+        if (e.isPaused()) {
             return " PAUSED";
         }
         return e instanceof SpreadEntry spread && !spread.active() ? " DORMANT" : "";
     }
+    private static final class DueNode {
+        final Entry entry;
+        long version;
+        long at;
+        long epoch;
+        boolean queued;
+
+        DueNode(Entry entry) {
+            this.entry = entry;
+        }
+    }
+
+    // Same sift order as java.util.PriorityQueue.
+    private static final class DueHeap {
+        private DueNode[] nodes = new DueNode[16];
+        private int size;
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        DueNode peek() {
+            return nodes[0];
+        }
+
+        void add(DueNode node) {
+            if (size == nodes.length) {
+                nodes = Arrays.copyOf(nodes, size * 2);
+            }
+            int at = size++;
+            while (at > 0) {
+                int parent = (at - 1) >>> 1;
+                if (compare(node, nodes[parent]) >= 0) {
+                    break;
+                }
+                nodes[at] = nodes[parent];
+                at = parent;
+            }
+            nodes[at] = node;
+        }
+
+        // Removes top node; caller checks isEmpty first.
+        DueNode remove() {
+            DueNode top = nodes[0];
+            DueNode last = nodes[--size];
+            nodes[size] = null;
+            if (size > 0) {
+                siftDown(0, last);
+            }
+            return top;
+        }
+
+        void removeStale() {
+            int kept = 0;
+            for (int i = 0; i < size; i++) {
+                DueNode node = nodes[i];
+                if (node.version == node.entry.dueVersion) {
+                    nodes[kept++] = node;
+                }
+            }
+            if (kept == size) {
+                return;
+            }
+            Arrays.fill(nodes, kept, size, null);
+            size = kept;
+            for (int i = (kept >>> 1) - 1; i >= 0; i--) {
+                siftDown(i, nodes[i]);
+            }
+        }
+
+        private void siftDown(int at, DueNode node) {
+            int half = size >>> 1;
+            while (at < half) {
+                int child = (at << 1) + 1;
+                if (child + 1 < size && compare(nodes[child], nodes[child + 1]) > 0) {
+                    child++;
+                }
+                if (compare(node, nodes[child]) <= 0) {
+                    break;
+                }
+                nodes[at] = nodes[child];
+                at = child;
+            }
+            nodes[at] = node;
+        }
+
+        private static int compare(DueNode a, DueNode b) {
+            int byEpoch = Long.compare(a.epoch, b.epoch);
+            return byEpoch != 0 ? byEpoch : Long.compareUnsigned(a.at, b.at);
+        }
+    }
+
+    // Min-heap ordered by lowest registration index first.
+    private static final class IndexHeap {
+        private Entry[] entries = new Entry[16];
+        private int size;
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        void add(Entry entry) {
+            if (size == entries.length) {
+                entries = Arrays.copyOf(entries, size * 2);
+            }
+            int at = size++;
+            while (at > 0) {
+                int parent = (at - 1) >>> 1;
+                if (entry.index >= entries[parent].index) {
+                    break;
+                }
+                entries[at] = entries[parent];
+                at = parent;
+            }
+            entries[at] = entry;
+        }
+
+        // Removes top node; caller checks isEmpty first.
+        Entry remove() {
+            Entry top = entries[0];
+            Entry last = entries[--size];
+            entries[size] = null;
+            int at = 0;
+            int half = size >>> 1;
+            while (at < half) {
+                int child = (at << 1) + 1;
+                if (child + 1 < size && entries[child].index > entries[child + 1].index) {
+                    child++;
+                }
+                if (last.index <= entries[child].index) {
+                    break;
+                }
+                entries[at] = entries[child];
+                at = child;
+            }
+            if (size > 0) {
+                entries[at] = last;
+            }
+            return top;
+        }
+
+        void clear() {
+            Arrays.fill(entries, 0, size, null);
+            size = 0;
+        }
+    }
+
     private static final class LaneState {
         final ArrayList<Entry> periodic = new ArrayList<>(16);
         final ArrayList<Entry> sliced = new ArrayList<>(16);
         final ArrayList<Entry> deferrable = new ArrayList<>(16);
-        final Map<Long, Long> nextPhase = new HashMap<>();
-        final Map<Long, Integer> nextTimePhase = new HashMap<>();
+        final ArrayList<Entry> collected = new ArrayList<>(16);
+        final ArrayList<Entry> pendingPeriodic = new ArrayList<>(16);
+        final IndexHeap mustRunReady = new IndexHeap();
+        final DueHeap pumpDue = new DueHeap();
+        final DueHeap timeDue = new DueHeap();
+        Entry changedHead;
+        int staleDue;
+        long anchorNanos;
+        long anchorEpoch;
+        boolean anchorSet;
+        final Map<Long, long[]> nextPhase = new HashMap<>();
+        final Map<Long, long[]> nextTimePhase = new HashMap<>();
+        boolean pumping;
+        boolean spreadPump;
+        // Thread inside this lane pump.
+        Thread pumpingThread;
         long pumpCount;
         long ran;
         long callbackNanos;
@@ -1498,6 +1616,8 @@ public final class Scheduler {
         long freeChunks;
         int slicedCursor;
         int listedSpread;
+        SpreadEntry spreadHead;
+        SpreadEntry spreadTail;
         int slicedTombstones;
         boolean slicedNeedsCompaction;
         int parkedSpread;
@@ -1509,18 +1629,83 @@ public final class Scheduler {
         SpreadEntry debtTail;
         boolean spreadFreeTurn;
         int deadlined;
-        long wakePump = Long.MIN_VALUE;
-        long wakeNanos = Long.MIN_VALUE;
         volatile long slicedWakeNanos = Long.MIN_VALUE;
-        final AtomicInteger cancellations = new AtomicInteger();
-        volatile boolean rescan;
+        private volatile boolean slicedRescan = true;
+        boolean slicedWakeNanosArmed;
+        // Cancellation counter guarded by scheduler stateLock.
+        int cancellations;
         long nextCostReportNanos;
-        final LongSupplier clock;
+        boolean costReportArmed;
         final Scheduler owner;
-        LaneState(Scheduler owner, LongSupplier clock) {
+        LaneState(Scheduler owner) {
             this.owner = owner;
-            this.clock = clock;
         }
+        void queueChange(Entry entry) {
+            if (!entry.sliced && !entry.queuedChange) {
+                entry.queuedChange = true;
+                entry.changedNext = changedHead;
+                changedHead = entry;
+            }
+        }
+
+        void invalidate(Entry entry) {
+            entry.dueVersion++;
+            if (entry.dueNode != null && entry.dueNode.queued) {
+                staleDue++;
+                entry.dueNode = null;
+            }
+        }
+
+        void schedule(Entry entry) {
+            DueNode node = entry.dueNode;
+            if (node == null) {
+                node = new DueNode(entry);
+                entry.dueNode = node;
+            }
+            node.version = entry.dueVersion;
+            node.at = entry.timeBased ? entry.nextDueNanos : entry.nextDuePump;
+            node.epoch = entry.timeBased ? epochOf(node.at) : 0L;
+            node.queued = true;
+            (entry.timeBased ? timeDue : pumpDue).add(node);
+        }
+
+        void observeTime(long now) {
+            if (!anchorSet) {
+                anchorSet = true;
+                anchorNanos = now;
+            } else if (now - anchorNanos >= 0L) {
+                if (Long.compareUnsigned(now, anchorNanos) < 0) {
+                    anchorEpoch++;
+                }
+                anchorNanos = now;
+            }
+        }
+
+        // Samples are less than half a clock cycle apart.
+        long epochOf(long nanos) {
+            int rawOrder = Long.compareUnsigned(nanos, anchorNanos);
+            if (nanos - anchorNanos >= 0L && rawOrder < 0) {
+                return anchorEpoch + 1L;
+            }
+            if (nanos - anchorNanos < 0L && rawOrder > 0) {
+                return anchorEpoch - 1L;
+            }
+            return anchorEpoch;
+        }
+
+        void resetSlicedWake() {
+            slicedWakeNanos = Long.MIN_VALUE;
+            slicedRescan = true;
+        }
+
+        boolean consumeSlicedRescan() {
+            if (!slicedRescan) {
+                return false;
+            }
+            slicedRescan = false;
+            return true;
+        }
+
         int slicedCount() {
             return sliced.size() - slicedTombstones + parkedSpread;
         }
@@ -1536,12 +1721,37 @@ public final class Scheduler {
         void appendSpread(SpreadEntry e) {
             e.slicedIndex = sliced.size();
             sliced.add(e);
+            e.spreadPrev = spreadTail;
+            if (spreadTail == null) {
+                spreadHead = e;
+            } else {
+                spreadTail.spreadNext = e;
+            }
+            spreadTail = e;
             listedSpread++;
+        }
+
+        void unlinkListedSpread(SpreadEntry e) {
+            SpreadEntry previous = e.spreadPrev;
+            SpreadEntry next = e.spreadNext;
+            if (previous == null) {
+                spreadHead = next;
+            } else {
+                previous.spreadNext = next;
+            }
+            if (next == null) {
+                spreadTail = previous;
+            } else {
+                next.spreadPrev = previous;
+            }
+            e.spreadPrev = null;
+            e.spreadNext = null;
+            listedSpread--;
         }
 
         void parkSpread(SpreadEntry e) {
             e.slicedIndex = -1;
-            listedSpread--;
+            unlinkListedSpread(e);
             e.parked = true;
             e.parkedPrev = parkedTail;
             if (parkedTail == null) {
@@ -1578,7 +1788,7 @@ public final class Scheduler {
             } else {
                 sliced.set(e.slicedIndex, null);
                 slicedTombstones++;
-                listedSpread--;
+                unlinkListedSpread(e);
             }
             appendSpread(e);
         }
@@ -1614,21 +1824,35 @@ public final class Scheduler {
         }
 
         long claimPhase(long periodPumps, long firstPump) {
-            long phase = nextPhase.getOrDefault(periodPumps, firstPump);
-            nextPhase.put(periodPumps, phase + 1);
-            return phase;
+            return claimPhase(nextPhase, periodPumps, firstPump);
         }
         int claimTimePhase(long periodNanos) {
-            int phase = nextTimePhase.getOrDefault(periodNanos, 0);
-            nextTimePhase.put(periodNanos, phase + 1);
-            return phase;
+            return (int) claimPhase(nextTimePhase, periodNanos, 0L);
+        }
+        private static long claimPhase(Map<Long, long[]> phases, Long period, long first) {
+            long[] phase = phases.get(period);
+            if (phase == null) {
+                phase = new long[] { first, 0L };
+                phases.put(period, phase);
+            }
+            phase[1]++;
+            return phase[0]++;
+        }
+        void releasePhase(JobSpec spec) {
+            Map<Long, long[]> phases = spec.timeBased() ? nextTimePhase : nextPhase;
+            Long period = spec.timeBased() ? spec.periodNanos() : spec.periodPumps();
+            long[] phase = phases.get(period);
+            if (--phase[1] == 0L) {
+                phases.remove(period);
+            }
         }
     }
     private static final class SpreadEntry extends Entry implements FrameSpreadHandle {
         final int parts;
         final int maxPumps;
-        final int phase;
-        FramePart work;
+        // Holds the running remainder when parts fit maxPumps.
+        int phase;
+        volatile FramePart work;
         int nextPart;
         int eligiblePumps;
         int target;
@@ -1636,6 +1860,8 @@ public final class Scheduler {
         boolean late;
         boolean dormant;
         int slicedIndex;
+        SpreadEntry spreadPrev;
+        SpreadEntry spreadNext;
         boolean parked;
         SpreadEntry parkedPrev;
         SpreadEntry parkedNext;
@@ -1649,7 +1875,7 @@ public final class Scheduler {
             super(spec, index, lane, true);
             this.parts = parts;
             this.maxPumps = maxPumps;
-            this.phase = FRAME_SPREAD ? Math.floorMod(index, maxPumps) : 0;
+            this.phase = Math.floorMod(index, maxPumps);
             this.work = work;
             registeredAtNanos = now;
         }
@@ -1659,46 +1885,42 @@ public final class Scheduler {
         }
 
         boolean readyForBudget() {
-            return ready && active() && (!FRAME_SPREAD || nextPart < target);
+            return ready && active() && nextPart < target;
         }
 
         @Override
         public boolean rearm() {
             Scheduler owner = lane.owner;
-            owner.checkSpreadOwner("FrameSpreadHandle.rearm");
-            if (active() || inCallback || cancelled) {
-                return false;
-            }
-            owner.ownerMutationDepth++;
-            inCallback = true;
+            owner.stateLock.lock();
             try {
-                if (!FRAME_SPREAD) {
-                    long now = lane.clock.getAsLong();
-                    if (cancelled) {
-                        return false;
-                    }
-                    registeredAtNanos = now;
-                    lastRunPump = 0L;
-                    lane.slicedWakeNanos = Long.MIN_VALUE;
+                owner.checkSpreadOwner("FrameSpreadHandle.rearm");
+                if (active() || inCallback || isCancelled()) {
+                    return false;
                 }
                 lane.relinkSpread(this);
                 nextPart = 0;
                 eligiblePumps = 0;
                 target = 0;
+                phase = Math.floorMod(index, maxPumps);
                 ready = false;
                 late = false;
                 dormant = false;
                 return true;
             } finally {
-                inCallback = false;
-                owner.leaveOwnerCall(false);
+                owner.stateLock.unlock();
             }
         }
 
         @Override
         public boolean isLate() {
-            lane.owner.checkSpreadOwner("FrameSpreadHandle.isLate");
-            return late;
+            Scheduler owner = lane.owner;
+            owner.stateLock.lock();
+            try {
+                owner.checkSpreadOwner("FrameSpreadHandle.isLate");
+                return late;
+            } finally {
+                owner.stateLock.unlock();
+            }
         }
     }
 
@@ -1706,12 +1928,31 @@ public final class Scheduler {
         final JobSpec spec;
         final int index;
         final LaneState lane;
-        Job job;
-        SlicedJob slicedJob;
-        ValuesJob valuesJob;
-        ValuesStep valuesStep;
+        volatile Job job;
+        volatile SlicedJob slicedJob;
+        volatile ValuesJob valuesJob;
+        volatile ValuesStep valuesStep;
         final boolean sliced;
-        volatile boolean expedited;
+        private static final int CANCELLED = 1;
+        private static final int PAUSED = 1 << 1;
+        private static final int RESUMED = 1 << 2;
+        private static final int EXPEDITED = 1 << 3;
+        private static final int RETIME = 1 << 4;
+        private static final VarHandle COST_EMA = longField(Entry.class, "costEmaNanos");
+        private static final VarHandle DEFERRALS = longField(Entry.class, "deferrals");
+        private static final VarHandle RUNS = longField(Entry.class, "runs");
+        private static final VarHandle PEAK_COST = longField(Entry.class, "peakCostNanos");
+        private static final VarHandle OVERRUNS = longField(Entry.class, "overruns");
+        // Request flags written only under stateLock.
+        private volatile int requests;
+        private long wantedPeriod;
+        private long retimeAtNanos;
+        Entry changedNext;
+        boolean queuedChange;
+        boolean indexed;
+        long collectedPump;
+        long dueVersion;
+        DueNode dueNode;
         boolean released;
         final boolean timeBased;
         final boolean mustRun;
@@ -1721,31 +1962,31 @@ public final class Scheduler {
         long yieldedOnPump = -1L;
         volatile long periodPumps;
         volatile long periodNanos;
-        // Derived from periodNanos.
+        // Starvation threshold derived from periodNanos.
         volatile long lateAfterNanos;
         long registeredAtNanos;
         long nextDuePump;
         long nextDueNanos;
         boolean due;
         long dueSinceNanos;
-        volatile long pausedAtNanos = Long.MIN_VALUE;
+        private long pausedAtNanos;
+        long pendingPausedNanos;
         long pausedNanosSinceRun;
         long lastRunNanos;
         long lastRunPump;
         long lastCleanRunNanos;
-        long costEmaNanos;
-        long deferrals;
-        // Counts every run entered.
-        long runs;
-        // Counts runs that returned.
+        volatile long costEmaNanos;
+        volatile long deferrals;
+        volatile long runs;
         long cleanRuns;
-        long peakCostNanos;
-        long overruns;
+        volatile long peakCostNanos;
+        volatile long overruns;
         int consecutiveFailures;
+        FailureLimiter failureLimiter;
         int consecutiveEscalationOverruns;
         long failedOnPump;
-        volatile boolean cancelled;
-        volatile boolean paused;
+        long pauseEpoch;
+        boolean resumedSinceRun;
         final long starvationDeadlineNanos;
         private final String costName;
         private final String costDeadline;
@@ -1776,44 +2017,123 @@ public final class Scheduler {
         }
         void recordCost(long nanos, long given) {
             if (nanos > 0L) {
-                costEmaNanos = costEmaNanos == 0L ? nanos : (costEmaNanos * 3 + nanos) >>> 2;
+                long mean = costEmaNanos;
+                COST_EMA.setRelease(this, mean == 0L ? nanos : (mean * 3 + nanos) >>> 2);
             }
-            runs++;
+            RUNS.setRelease(this, runs + 1L);
             if (nanos > peakCostNanos) {
-                peakCostNanos = nanos;
+                PEAK_COST.setRelease(this, nanos);
             }
             if (given > 0L && nanos > given) {
-                overruns++;
+                OVERRUNS.setRelease(this, overruns + 1L);
             }
         }
         @Override
         public String label() {
             return spec.label();
         }
+        boolean hasRequest(int mask) {
+            return (requests & mask) != 0;
+        }
+
+        private void setRequest(int mask) {
+            requests = requests | mask;
+        }
+
+        private void clearRequest(int mask) {
+            requests = requests & ~mask;
+        }
+
         @Override
         public boolean isCancelled() {
-            return cancelled;
+            return hasRequest(CANCELLED);
         }
+
         @Override
         public void cancel() {
-            cancelled = true;
-            lane.cancellations.incrementAndGet();
+            ReentrantLock lock = lane.owner.stateLock;
+            lock.lock();
+            try {
+                cancelLocked();
+            } finally {
+                lock.unlock();
+            }
         }
+
+        boolean cancelLocked() {
+            if (isCancelled()) {
+                return false;
+            }
+            job = null;
+            slicedJob = null;
+            valuesJob = null;
+            valuesStep = null;
+            if (this instanceof SpreadEntry spread) {
+                spread.work = null;
+            }
+            setRequest(CANCELLED);
+            lane.queueChange(this);
+            lane.cancellations++;
+            return true;
+        }
+
         @Override
-        public void setPaused(boolean p) {
-            if (p) {
-                pausedAtNanos = lane.clock.getAsLong();
-            }
-            paused = p;
-            if (!p) {
-                lane.rescan = true;
-                lane.slicedWakeNanos = Long.MIN_VALUE;
+        public void setPaused(boolean pause) {
+            Scheduler owner = lane.owner;
+            owner.stateLock.lock();
+            try {
+                if (isPaused() == pause || isCancelled()) {
+                    return;
+                }
+                long sampled = owner.sampleClock();
+                if (isPaused() == pause || isCancelled()) {
+                    return;
+                }
+                if (pause) {
+                    pausedAtNanos = lastRunPump != 0L && lastRunNanos - sampled > 0L ? lastRunNanos : sampled;
+                    setRequest(PAUSED);
+                    lane.queueChange(this);
+                    return;
+                }
+                long start = lastRunPump != 0L && lastRunNanos - pausedAtNanos > 0L
+                        ? lastRunNanos : pausedAtNanos;
+                pendingPausedNanos = plus(pendingPausedNanos, Math.max(0L, sampled - start));
+                pauseEpoch++;
+                requests = (requests | RESUMED) & ~PAUSED;
+                lane.queueChange(this);
+                lane.resetSlicedWake();
+            } finally {
+                owner.stateLock.unlock();
             }
         }
+
+        void markRunStarted(long now, long pumpCount) {
+            lastRunNanos = now;
+            lastRunPump = pumpCount;
+            pausedNanosSinceRun = 0L;
+            resumedSinceRun = false;
+        }
+        boolean tollPause() {
+            if (isPaused()) {
+                return false;
+            }
+            if (hasRequest(RESUMED)) {
+                if (due) {
+                    dueSinceNanos += pendingPausedNanos;
+                }
+                pausedNanosSinceRun = plus(pausedNanosSinceRun, pendingPausedNanos);
+                pendingPausedNanos = 0L;
+                clearRequest(RESUMED);
+                resumedSinceRun = true;
+            }
+            return true;
+        }
+
         @Override
         public boolean isPaused() {
-            return paused;
+            return hasRequest(PAUSED);
         }
+
         @Override
         public void expedite() {
             if (sliced) {
@@ -1822,42 +2142,42 @@ public final class Scheduler {
                         + " sliced job."
                         + " Use Scheduler.register instead.");
             }
-            if (cancelled || paused) {
-                return;
+            ReentrantLock lock = lane.owner.stateLock;
+            lock.lock();
+            try {
+                if (!isCancelled() && !isPaused()) {
+                    setRequest(EXPEDITED);
+                    lane.queueChange(this);
+                }
+            } finally {
+                lock.unlock();
             }
-            expedited = true;
-            lane.rescan = true;
         }
+
         @Override
         public long averageCostNanos() {
-            lane.owner.reportIfOffThreadCounterRead("averageCostNanos");
             return costEmaNanos;
         }
         @Override
         public long deferrals() {
-            lane.owner.reportIfOffThreadCounterRead("deferrals");
             return deferrals;
         }
         @Override
         public long runs() {
-            lane.owner.reportIfOffThreadCounterRead("runs");
             return runs;
         }
         @Override
         public long peakCostNanos() {
-            lane.owner.reportIfOffThreadCounterRead("peakCostNanos");
             return peakCostNanos;
         }
         @Override
         public long overruns() {
-            lane.owner.reportIfOffThreadCounterRead("overruns");
             return overruns;
         }
         @Override
         public void setPeriodMillis(long millis) {
-            boolean ownerCall = lane.owner.enterMutation(Call.RETIME);
+            lane.owner.stateLock.lock();
             try {
-                lane.owner.reportIfOffThreadRetime("setPeriodMillis");
                 if (millis < 1) {
                     throw new IllegalArgumentException("millis must be >= 1, was " + millis);
                 }
@@ -1870,21 +2190,18 @@ public final class Scheduler {
                 if (spec.hasDeadline() && wanted >= spec.deadlineNanos()) {
                     wanted = spec.deadlineNanos() - 1L;
                 }
-                if (wanted == periodNanos) {
-                    return;
+                if (wanted != requestedPeriod()) {
+                    retimeAtNanos = lane.owner.sampleClock();
+                    requestRetime(wanted);
                 }
-                periodNanos = wanted;
-                lateAfterNanos = plus(wanted, wanted / 2L);
-                rearmNanos(wanted);
             } finally {
-                lane.owner.leaveCall(ownerCall, false);
+                lane.owner.stateLock.unlock();
             }
         }
         @Override
         public void setPeriodPumps(long pumps) {
-            boolean ownerCall = lane.owner.enterMutation(Call.RETIME);
+            lane.owner.stateLock.lock();
             try {
-                lane.owner.reportIfOffThreadRetime("setPeriodPumps");
                 if (pumps < 1) {
                     throw new IllegalArgumentException("pumps must be >= 1, was " + pumps);
                 }
@@ -1893,7 +2210,7 @@ public final class Scheduler {
                             + " not pumps. Use setPeriodMillis or"
                             + " JobSpec.everyPumps.");
                 }
-                if (pumps == periodPumps) {
+                if (pumps == requestedPeriod()) {
                     return;
                 }
                 if (spec.hasDeadline()) {
@@ -1903,25 +2220,49 @@ public final class Scheduler {
                             + " Register it without"
                             + " withDeadlineMillis.");
                 }
-                periodPumps = pumps;
-                rearmPumps(pumps);
+                requestRetime(pumps);
             } finally {
-                lane.owner.leaveCall(ownerCall, false);
+                lane.owner.stateLock.unlock();
             }
         }
-        private void rearmNanos(long period) {
-            long now = lane.clock.getAsLong();
-            long armed = lastRunPump == 0L ? nextDueNanos : plus(lastRunNanos, period);
-            nextDueNanos = Math.min(armed, plus(now, period));
-            standDownIfDeferred(nextDueNanos > now);
-            lane.rescan = true;
+        private long requestedPeriod() {
+            if (hasRequest(RETIME)) {
+                return wantedPeriod;
+            }
+            return timeBased ? periodNanos : periodPumps;
+        }
+
+        private void requestRetime(long period) {
+            wantedPeriod = period;
+            setRequest(RETIME);
+            lane.queueChange(this);
+        }
+
+        private void applyRetime() {
+            if (!hasRequest(RETIME)) {
+                return;
+            }
+            clearRequest(RETIME);
+            if (timeBased) {
+                periodNanos = wantedPeriod;
+                lateAfterNanos = plus(periodNanos, periodNanos / 2L);
+                rearmNanos(periodNanos, retimeAtNanos);
+            } else {
+                periodPumps = wantedPeriod;
+                rearmPumps(periodPumps);
+            }
+        }
+
+        private void rearmNanos(long period, long now) {
+            long armed = lastRunPump == 0L ? nextDueNanos : lastRunNanos + period;
+            nextDueNanos = armed - now <= period ? armed : now + period;
+            standDownIfDeferred(now - nextDueNanos < 0L);
         }
         private void rearmPumps(long period) {
             long seen = lane.pumpCount;
             long armed = lastRunPump == 0L ? nextDuePump : plus(lastRunPump, period);
             nextDuePump = Math.min(armed, plus(seen, period));
             standDownIfDeferred(nextDuePump > seen);
-            lane.rescan = true;
         }
         private void standDownIfDeferred(boolean deferred) {
             if (due && deferred) {
@@ -1931,12 +2272,23 @@ public final class Scheduler {
         }
         @Override
         public long periodMillis() {
-            return periodNanos / 1_000_000L;
+            return timeBased ? readRequestedPeriod() / 1_000_000L : 0L;
         }
         @Override
         public long periodPumps() {
-            return periodPumps;
+            return timeBased ? 0L : readRequestedPeriod();
         }
+
+        private long readRequestedPeriod() {
+            ReentrantLock lock = lane.owner.stateLock;
+            lock.lock();
+            try {
+                return requestedPeriod();
+            } finally {
+                lock.unlock();
+            }
+        }
+
         @Override
         public int registrationIndex() {
             return index;

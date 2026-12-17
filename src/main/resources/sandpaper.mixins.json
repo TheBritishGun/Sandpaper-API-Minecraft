@@ -6,6 +6,7 @@
   "client": [
     "FontAccessor",
     "MinecraftMixin",
+    "MinecraftRenderMixin",
     "PackRepositoryAccessor",
     "TrueTypeProviderMixin"
   ],

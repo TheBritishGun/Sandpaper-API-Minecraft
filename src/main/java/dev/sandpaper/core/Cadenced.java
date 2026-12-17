@@ -1,11 +1,21 @@
 package dev.sandpaper.core;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 public final class Cadenced<T> {
-    private static final AtomicInteger UNNAMED = new AtomicInteger();
+    private static final AtomicLong UNNAMED = new AtomicLong();
+    private static final VarHandle VALUE;
+    static {
+        try {
+            VALUE = MethodHandles.lookup().findVarHandle(Cadenced.class, "value", Object.class);
+        } catch (ReflectiveOperationException missing) {
+            throw new ExceptionInInitializerError(missing);
+        }
+    }
     private volatile T value;
-    private Handle handle;
+    private volatile Handle handle;
     private Cadenced(T initial) {
         this.value = initial;
     }
@@ -16,18 +26,22 @@ public final class Cadenced<T> {
         Objects.requireNonNull(compute, "compute");
         Cadenced<T> cadenced = new Cadenced<>(initial);
         cadenced.handle = scheduler.registerValues(spec,
-                (since, pumps, catchUp, remaining, runIndex) -> cadenced.value = compute.get());
+                (since, pumps, catchUp, remaining, runIndex) -> cadenced.publish(compute.get()));
         return cadenced;
     }
     public static <T> Cadenced<T> everyOtherFrame(Scheduler scheduler, T initial,
                                                   Supplier<T> compute) {
         return everyOtherFrame(scheduler, initial, compute,
-                "cadenced-hud-" + UNNAMED.incrementAndGet());
+                "cadenced-hud-" + Long.toUnsignedString(UNNAMED.incrementAndGet()));
     }
     public static <T> Cadenced<T> everyOtherFrame(Scheduler scheduler, T initial,
                                                   Supplier<T> compute, String label) {
         return register(scheduler, JobSpec.everyPumps(Lane.RENDER, 2)
                 .withLabel(label), initial, compute);
+    }
+    // Release pairs with the volatile read in get().
+    void publish(T next) {
+        VALUE.setRelease(this, next);
     }
     public T get() {
         return value;

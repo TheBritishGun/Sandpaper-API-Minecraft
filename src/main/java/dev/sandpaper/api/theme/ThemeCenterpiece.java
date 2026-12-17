@@ -15,7 +15,6 @@ public sealed interface ThemeCenterpiece
             int texHeight,
             float widthScale,
             float crownYRatio,
-            float scrollLiftFactor,
             float scrollSpinRadPerPx,
             float idleSpinRadPerSec) implements ThemeCenterpiece {
 
@@ -33,9 +32,6 @@ public sealed interface ThemeCenterpiece
             if (!Float.isFinite(crownYRatio) || crownYRatio < MIN_CROWN_Y_RATIO || crownYRatio > MAX_CROWN_Y_RATIO) {
                 throw new IllegalArgumentException("Crown Y ratio must be in [0.49, 0.68]");
             }
-            if (!Float.isFinite(scrollLiftFactor) || scrollLiftFactor < 0.0f) {
-                throw new IllegalArgumentException("Scroll lift factor must be finite and nonnegative");
-            }
             if (!Float.isFinite(scrollSpinRadPerPx) || !Float.isFinite(idleSpinRadPerSec)) {
                 throw new IllegalArgumentException("Spin rates must be finite");
             }
@@ -49,10 +45,18 @@ public sealed interface ThemeCenterpiece
     }
 
     @FunctionalInterface
-    interface CenterpiecePainter extends AutoCloseable {
+    interface CenterpiecePainter extends ThemePainterHints, AutoCloseable {
         void paint(ThemeSurface surface, CenterpieceContext ctx);
 
         default boolean pointerDown(double mouseX, double mouseY, CenterpieceContext ctx) {
+            return false;
+        }
+
+        default boolean pointerDragged(double mouseX, double mouseY, CenterpieceContext ctx) {
+            return false;
+        }
+
+        default boolean pointerUp(double mouseX, double mouseY, CenterpieceContext ctx) {
             return false;
         }
 
@@ -85,5 +89,9 @@ public sealed interface ThemeCenterpiece
         double elapsedSeconds();
 
         double dtSeconds();
+
+        default float scrollOffsetY() {
+            return 0.0F;
+        }
     }
 }

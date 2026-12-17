@@ -1,6 +1,7 @@
 package dev.sandpaper.api.theme;
 
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
@@ -13,7 +14,14 @@ public record MenuTheme(
         ThemeBackdrop backdrop,
         ThemeCenterpiece centerpiece,
         ThemeAmbient ambient,
-        ThemeSounds sounds) {
+        ThemeSounds sounds,
+        BooleanSupplier tritiumInk) {
+
+    public MenuTheme(Identifier id, Component displayName, ThemePalette palette, ThemeChrome chrome,
+            ThemeBanner banner, ThemeBackdrop backdrop, ThemeCenterpiece centerpiece, ThemeAmbient ambient,
+            ThemeSounds sounds) {
+        this(id, displayName, palette, chrome, banner, backdrop, centerpiece, ambient, sounds, null);
+    }
 
     public MenuTheme {
         Objects.requireNonNull(id, "id");

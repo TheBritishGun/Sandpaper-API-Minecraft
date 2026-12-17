@@ -24,13 +24,8 @@ public final class Background {
     }
     public static ThreadFactory factory(String prefix) {
         Objects.requireNonNull(prefix, "prefix");
-        return new ThreadFactory() {
-            private final AtomicInteger n = new AtomicInteger();
-            @Override
-            public Thread newThread(Runnable r) {
-                return thread(r, prefix + n.incrementAndGet());
-            }
-        };
+        AtomicInteger n = new AtomicInteger();
+        return r -> thread(r, prefix + n.incrementAndGet());
     }
     public static void run(Runnable work) {
         Objects.requireNonNull(work, "work");
@@ -56,13 +51,17 @@ public final class Background {
             set(self, was);
         }
     }
-    private static void setBackgroundPriority(Thread t) {
+    static void setBackgroundPriority(Thread t) {
         set(t, PRIORITY);
     }
     private static void set(Thread t, int priority) {
         try {
-            t.setPriority(priority);
+            ThreadGroup group = t.getThreadGroup();
+            if (priority != t.getPriority() || (group != null && priority > group.getMaxPriority())) {
+                t.setPriority(priority);
+            }
         } catch (RuntimeException refused) {
+            // Best effort: restricted thread groups may refuse priority lowering.
         }
     }
 }

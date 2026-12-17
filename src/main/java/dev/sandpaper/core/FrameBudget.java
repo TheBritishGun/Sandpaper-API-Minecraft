@@ -1,7 +1,7 @@
 package dev.sandpaper.core;
 // Computes a frame time budget.
 public final class FrameBudget {
-    // Vanilla unlimited framerate sentinel.
+    // Sentinel value for Minecraft's unlimited framerate setting.
     private static final int UNLIMITED_FRAMERATE_CUTOFF = 260;
     private final long targetNanos;
     private final long minNanos;

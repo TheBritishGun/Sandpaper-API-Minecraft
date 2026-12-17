@@ -36,6 +36,15 @@ public abstract class Opt {
         this.name = Objects.requireNonNull(name, "name");
         this.description = description == null ? Component.empty() : description;
     }
+    // Counts value changes of every option.
+    private static volatile int revision;
+    public static int revision() {
+        return revision;
+    }
+    // Marks a change that no value change reports.
+    public static void touch() {
+        revision++;
+    }
     public final Component name() {
         return name;
     }
@@ -125,7 +134,7 @@ public abstract class Opt {
         private T pending;
         private T initial;
         private int stagings;
-        private int applies;
+        private int completions;
         protected Value(Component name, Component description,
                 T defaultValue, T current, Consumer<T> sink) {
             super(name, description);
@@ -144,19 +153,26 @@ public abstract class Opt {
             return initial;
         }
         protected final String labelledOverride(Function<T, String> text) {
+            return labelledOverride(text, pending());
+        }
+        protected final String labelledOverride(Function<T, String> text, T value) {
             if (text != null) {
-                String written = text.apply(pending());
+                String written = text.apply(value);
                 if (written != null && !written.isBlank()) {
                     return written;
                 }
             }
             return null;
         }
-        public final void set(T value) {
+        public void set(T value) {
+            if (value == null) {
+                throw new NullPointerException(named(name()) + " cannot be set to null.");
+            }
             if (Objects.equals(pending, value)) {
                 return;
             }
             pending = value;
+            revision++;
             int staging = ++stagings;
             Throwable first = null;
             for (int at = 0, told = listeners.size(); at < told; at++) {
@@ -186,7 +202,8 @@ public abstract class Opt {
             }
         }
         public final void onChange(Consumer<T> listener) {
-            listeners.add(listener);
+            listeners.add(Objects.requireNonNull(listener, () -> named(name())
+                    + " has no listener."));
         }
         @Override
         public boolean changed() {
@@ -198,43 +215,26 @@ public abstract class Opt {
         }
         @Override
         public final void reset() {
-            pending = defaultValue;
-            int staging = ++stagings;
-            Throwable first = null;
-            for (int at = 0, told = listeners.size(); at < told; at++) {
-                try {
-                    listeners.get(at).accept(defaultValue);
-                } catch (VirtualMachineError fatal) {
-                    throw fatal;
-                } catch (Throwable fault) {
-                    if (first == null) {
-                        first = fault;
-                    } else if (fault != first) {
-                        first.addSuppressed(fault);
-                    }
-                }
-                if (stagings != staging) {
-                    break;
-                }
+            if (Objects.equals(pending, defaultValue)) {
+                return;
             }
-            if (first instanceof RuntimeException unchecked) {
-                throw unchecked;
-            }
-            if (first instanceof Error error) {
-                throw error;
-            }
-            if (first != null) {
-                throw new IllegalStateException(first);
-            }
+            set(defaultValue);
         }
         @Override
         public void apply() {
-            int applying = ++applies;
+            int before = completions;
             T applied = pending;
+            if (!shouldApply(applied) || completions != before) {
+                return;
+            }
             sink.accept(applied);
-            if (applies == applying) {
+            if (completions == before) {
                 initial = applied;
             }
+            completions++;
+        }
+        protected boolean shouldApply(T value) {
+            return true;
         }
     }
     public static final class Bool extends Value<Boolean> {
@@ -345,6 +345,12 @@ public abstract class Opt {
             return pending();
         }
         @Override
+        public void set(Integer value) {
+            if (value != null) {
+                super.set(Math.clamp(value, low, high));
+            }
+        }
+        @Override
         public void setNumber(double value) {
             if (Double.isNaN(value)) {
                 return;
@@ -358,6 +364,7 @@ public abstract class Opt {
         }
     }
     public static final class Floats extends Value<Float> implements Ranged {
+        private static final Float DISPLAY_ZERO = Float.valueOf(0.0f);
         private final float low;
         private final float high;
         private final float step;
@@ -403,9 +410,11 @@ public abstract class Opt {
         private static float checkedCurrent(float current, float defaultValue, float low,
                 float high) {
             if (Float.isNaN(current)) {
-                return defaultValue;
+                return zeroWithoutSign(defaultValue);
             }
-            return clamp(current, low, high);
+            // Keep the stored sign for listener notification on edit.
+            float bounded = clamp(current, low, high);
+            return current == 0.0f && bounded == 0.0f ? current : zeroWithoutSign(bounded);
         }
         private static float clamp(double value, float low, float high) {
             return value < low ? low : (value > high ? high : (float) value);
@@ -425,14 +434,15 @@ public abstract class Opt {
         }
         @Override
         public String format() {
-            String written = labelledOverride(text);
+            Float held = pending();
+            Float value = held != null && held.floatValue() == 0.0f ? DISPLAY_ZERO : held;
+            String written = labelledOverride(text, value);
             if (written != null) {
                 return written;
             }
-            Float value = pending();
             Locale locale = Locale.getDefault(Locale.Category.FORMAT);
             if (shown == null || value != shownFor || locale != shownIn) {
-                shown = withoutGroupingGaps(String.format("%,.1f", pending()));
+                shown = withoutGroupingGaps(String.format("%,.1f", value));
                 shownFor = value;
                 shownIn = locale;
             }
@@ -472,17 +482,26 @@ public abstract class Opt {
             return super.edited();
         }
         @Override
+        public void set(Float value) {
+            if (value == null || !Float.isFinite(value)) {
+                return;
+            }
+            float bounded = clamp(value, low, high);
+            float normalized = value == 0.0f && bounded == 0.0f ? value : zeroWithoutSign(bounded);
+            super.set(normalized);
+        }
+        @Override
         public void setNumber(double value) {
             if (Double.isNaN(value)) {
                 return;
             }
-            float clamped = clamp(value, low, high);
+            float staged = zeroWithoutSign(clamp(value, low, high));
+            float compared = value == 0.0 && staged == 0.0f ? (float) value : staged;
             Float current = pending();
-            if (current != null && Float.floatToRawIntBits(current)
-                    == Float.floatToRawIntBits(clamped)) {
+            if (current != null && Float.floatToRawIntBits(current) == Float.floatToRawIntBits(compared)) {
                 return;
             }
-            set(zeroWithoutSign(clamped));
+            set(staged);
         }
     }
     public static final class Cycle<T> extends Value<T> {
@@ -628,6 +647,14 @@ public abstract class Opt {
             }
             return position;
         }
+        @Override
+        public void set(T value) {
+            if (value == null || !values.contains(value)) {
+                throw new IllegalArgumentException("the choice given to " + named(name())
+                        + " is not on its list.");
+            }
+            super.set(value);
+        }
         public void setIndex(int index) {
             if (index >= 0 && index < values.size()) {
                 position = index;
@@ -636,8 +663,8 @@ public abstract class Opt {
         }
     }
     public static final class Text extends Value<String> implements Editable {
-        private final Function<String, String> refusing;
         private final String given;
+        private final Function<String, String> refusing;
         public Text(Component name, Component description, String defaultValue,
                 String current, Consumer<String> sink) {
             this(name, description, defaultValue, current, sink, null);
@@ -651,7 +678,7 @@ public abstract class Opt {
                 throw new NullPointerException(named(name) + " has no shipped value.");
             }
             this.refusing = refusing;
-            this.given = pending();
+            given = pending();
         }
         public static Text refusing(Component name, Component description,
                 String defaultValue, String current, Consumer<String> sink,
@@ -683,15 +710,13 @@ public abstract class Opt {
             }
         }
         @Override
-        public void apply() {
-            String held = pending();
-            String refused = refusal(held);
+        protected boolean shouldApply(String value) {
+            String refused = refusal(value);
             if (refused == null) {
-                super.apply();
-                return;
+                return true;
             }
-            if (Objects.equals(held, given)) {
-                return;
+            if (Objects.equals(value, given)) {
+                return false;
             }
             throw new IllegalStateException(refused);
         }

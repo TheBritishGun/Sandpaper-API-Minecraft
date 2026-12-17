@@ -16,6 +16,7 @@ final class SandpaperDebugHud {
     private static final int LINE_HEIGHT = 10;
     private static final int BOTTOM_MARGIN = 14;
     private static final StringBuilder LINE = new StringBuilder(96);
+    private static final Scheduler.LaneStatsSink JOB_TOTALS = SandpaperDebugHud::appendJobTotals;
     private SandpaperDebugHud() {
     }
     static void register(Scheduler scheduler, WorkPool pool, SandpaperClient client) {
@@ -75,24 +76,10 @@ final class SandpaperDebugHud {
     }
     private static List<String> buildLines(Scheduler scheduler, WorkPool pool,
                                            SandpaperClient client) {
-        Scheduler.LaneStats tick = scheduler.stats(Lane.TICK);
-        Scheduler.LaneStats render = scheduler.stats(Lane.RENDER);
         WorkPool.Stats ps = pool.stats();
         StringBuilder line = LINE;
-        line.setLength(0);
-        line.append("sandpaper  tick ").append(tick.pumps())
-                .append(" pumps ").append(tick.periodic()).append('/').append(tick.sliced())
-                .append(" jobs ran ").append(tick.ran())
-                .append(" def ").append(tick.deferred())
-                .append(" free ").append(tick.freeChunks());
-        String tickJobs = line.toString();
-        line.setLength(0);
-        line.append("      render ").append(render.pumps())
-                .append(" pumps ").append(render.periodic()).append('/').append(render.sliced())
-                .append(" jobs ran ").append(render.ran())
-                .append(" def ").append(render.deferred())
-                .append(" free ").append(render.freeChunks());
-        String renderJobs = line.toString();
+        String tickJobs = laneLine(scheduler, Lane.TICK, "sandpaper  tick ");
+        String renderJobs = laneLine(scheduler, Lane.RENDER, "      render ");
         line.setLength(0);
         line.append("      tick ");
         appendMillis(line, client.tickBudget().smoothedFrameNanos());
@@ -113,6 +100,18 @@ final class SandpaperDebugHud {
                 .append(" to apply");
         String poolState = line.toString();
         return List.of(tickJobs, renderJobs, tickBudget, frameBudget, poolState);
+    }
+    private static String laneLine(Scheduler scheduler, Lane lane, String prefix) {
+        LINE.setLength(0);
+        LINE.append(prefix);
+        scheduler.readStats(lane, JOB_TOTALS);
+        return LINE.toString();
+    }
+    private static void appendJobTotals(long pumps, long ran, long deferred, int periodic, int sliced,
+                                        long freeChunks, long callbackNanos) {
+        LINE.append(pumps).append(" pumps ").append(periodic).append('/').append(sliced)
+                .append(" jobs ran ").append(ran).append(" def ").append(deferred)
+                .append(" free ").append(freeChunks);
     }
     private static void appendMillis(StringBuilder out, long nanos) {
         long hundredths = (nanos + 5_000L) / 10_000L;

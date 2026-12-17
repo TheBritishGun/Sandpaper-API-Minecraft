@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.sandpaper.client.vk.port262.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "BlazeCreateMixin",
+    "BlazeEncoderAccess",
+    "BlazeDeviceMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

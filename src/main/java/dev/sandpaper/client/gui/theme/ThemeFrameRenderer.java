@@ -1,6 +1,7 @@
 package dev.sandpaper.client.gui.theme;
 
 import dev.sandpaper.api.theme.MenuTheme;
+import dev.sandpaper.api.theme.SpecialTheme;
 import dev.sandpaper.api.theme.ThemeBackdrop;
 import dev.sandpaper.api.theme.ThemeBanner;
 import dev.sandpaper.api.theme.ThemeCenterpiece;
@@ -13,6 +14,9 @@ public final class ThemeFrameRenderer {
     private static final int BORDER_DIVISOR = 3;
     private static final int SLICES_PER_AXIS = 3;
     private static final int OPPOSITE_EDGES = 2;
+    private static final float FRAME_RAIL_OFFSET = 2.0F / 52.0F;
+    private static final float CORNER_ART_PAD_X = 0.05F;
+    private static final float CORNER_ART_PAD_Y = 0.00625F;
     private static final int WHITE = 0xFFFFFFFF;
     private static final int ALPHA_SHIFT = 24;
     private static final int RGB_MASK = 0x00FFFFFF;
@@ -52,12 +56,11 @@ public final class ThemeFrameRenderer {
     }
 
     public static void drawBanner(ThemeSurface surface, ThemeBanner banner, BlendedPalette palette, int x, int y,
-            int width, int height, String title, boolean highlightTopRight, boolean peekActive) {
+            int width, int height, String title, boolean highlight) {
         if (width <= 0 || height <= 0) {
             return;
         }
         int corner = Math.max(1, Math.min(width, height) / OPPOSITE_EDGES);
-        boolean highlight = highlightTopRight || peekActive;
         drawBannerWellAndRails(surface, palette, x, y, width, height, corner,
                 railInsetX(banner), railInsetY(banner), cornerSpan(banner));
         if (hasBannerRails(width, height)) {
@@ -67,7 +70,7 @@ public final class ThemeFrameRenderer {
         int boxWidth = Math.max(1, width - reservedRight);
         drawBannerTitle(surface, banner, palette, x, y, boxWidth, height, title);
         if (highlight) {
-            drawPeekMark(surface, palette, x + width, y, corner);
+            drawBannerHighlight(surface, palette, x + width, y, corner);
         }
     }
 
@@ -138,18 +141,46 @@ public final class ThemeFrameRenderer {
             }
             case ThemeBackdrop.StaticTexture texture -> drawStaticBackdrop(surface, texture, ctx);
             case ThemeBackdrop.Custom custom -> registry.paintBackdrop(theme, surface, ctx);
+            case ThemeBackdrop.WorkbenchWood wood -> {
+            }
+        }
+    }
+
+    public static void drawFrame(ThemeSurface surface, ThemeBanner banner, BlendedPalette palette, int x, int y,
+            int width, int height, int cornerSize) {
+        if (width <= 0 || height <= 0 || !hasBannerRails(width, height)) {
+            return;
+        }
+        int corner = Math.clamp(cornerSize, 1, Math.max(1, Math.min(width, height) / OPPOSITE_EDGES));
+        int offset = Math.max(1, Math.round(corner * FRAME_RAIL_OFFSET));
+        int left = x + offset;
+        int right = x + width - offset - 2;
+        int top = y + offset;
+        int bottom = y + height - offset - 2;
+        drawRails(surface, palette, x, y, width, height, left, top, right, bottom, corner, cornerSpan(banner));
+        drawCorners(surface, banner, palette, x, y, width, height, corner, false);
+    }
+
+    public static void drawGlassPanel(ThemeSurface surface, int x, int y, int width, int height,
+            BlendedPalette palette) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        surface.fill(x, y, x + width, y + height, palette.infoFill);
+        if (width > 4 && height > 3) {
+            surface.fill(x + 2, y, x + width - 2, y + 1, palette.infoBorderInner);
         }
     }
 
     static void drawBannerBlend(ThemeSurface surface, ThemeBanner first, ThemeBanner second, float weight,
             BlendedPalette palette, int x, int y, int width, int height, String title,
-            boolean highlight, boolean peek) {
+            boolean highlight) {
         if (width <= 0 || height <= 0) {
             return;
         }
         float blend = Float.isNaN(weight) ? 0.0F : Math.clamp(weight, 0.0F, 1.0F);
         if (first == second || blend == 0.0F || blend == 1.0F) {
-            drawBanner(surface, blend == 1.0F ? second : first, palette, x, y, width, height, title, highlight, peek);
+            drawBanner(surface, blend == 1.0F ? second : first, palette, x, y, width, height, title, highlight);
             return;
         }
         float insetX = lerp(railInsetX(first), railInsetX(second), blend);
@@ -159,15 +190,15 @@ public final class ThemeFrameRenderer {
         drawBannerWellAndRails(surface, palette, x, y, width, height, size, insetX, insetY, span);
         if (hasBannerRails(width, height)) {
             drawBlendedCorners(surface, first, second, palette, x, y, width, height, size,
-                    highlight || peek, blend, insetX, insetY, span);
+                    highlight, blend, insetX, insetY, span);
         }
         float reserveWeight = (reservesRightSlot(first) ? 1.0F - blend : 0.0F)
                 + (reservesRightSlot(second) ? blend : 0.0F);
         int reservedRight = Math.round(maxRightSlot(width, height) * reserveWeight);
         int boxWidth = Math.max(1, width - reservedRight);
         drawBlendedBannerTitle(surface, first, second, palette, x, y, boxWidth, height, title, blend);
-        if (highlight || peek) {
-            drawPeekMark(surface, palette, x + width, y, size);
+        if (highlight) {
+            drawBannerHighlight(surface, palette, x + width, y, size);
         }
     }
 
@@ -187,7 +218,7 @@ public final class ThemeFrameRenderer {
         return start + (end - start) * weight;
     }
 
-    private static void drawPeekMark(ThemeSurface surface, BlendedPalette palette, int right, int y, int size) {
+    private static void drawBannerHighlight(ThemeSurface surface, BlendedPalette palette, int right, int y, int size) {
         int mark = Math.max(1, size / BORDER_DIVISOR);
         surface.fill(right - mark - 1, y + 1, right - 1, y + 2, palette.cornerHighlight);
     }
@@ -225,19 +256,35 @@ public final class ThemeFrameRenderer {
             return false;
         }
         int border = Math.min(limit, Math.clamp(limit, chrome.minDrawBorderPx(), chrome.maxDrawBorderPx()));
+        int texWidth = chrome.texWidth();
+        int texHeight = chrome.texHeight();
+        int leftX = sliceStart(0, x, width, border);
+        int middleX = sliceStart(1, x, width, border);
+        int rightX = sliceStart(2, x, width, border);
+        int leftW = sliceSize(0, width, border);
+        int middleW = sliceSize(1, width, border);
+        int rightW = sliceSize(2, width, border);
+        int leftU = sliceStart(0, 0, texWidth, source);
+        int middleU = sliceStart(1, 0, texWidth, source);
+        int rightU = sliceStart(2, 0, texWidth, source);
+        int leftSrcW = sliceSize(0, texWidth, source);
+        int middleSrcW = sliceSize(1, texWidth, source);
+        int rightSrcW = sliceSize(2, texWidth, source);
         boolean drawn = true;
         for (int row = 0; row < SLICES_PER_AXIS && drawn; row++) {
             int dy = sliceStart(row, y, height, border);
-            int sy = sliceStart(row, 0, chrome.texHeight(), source);
+            int sy = sliceStart(row, 0, texHeight, source);
             int dh = sliceSize(row, height, border);
-            int sh = sliceSize(row, chrome.texHeight(), source);
-            for (int col = 0; col < SLICES_PER_AXIS && drawn; col++) {
-                int dx = sliceStart(col, x, width, border);
-                int sx = sliceStart(col, 0, chrome.texWidth(), source);
-                int dw = sliceSize(col, width, border);
-                int sw = sliceSize(col, chrome.texWidth(), source);
-                drawn = surface.blitRegion(texture, dx, dy, dw, dh, sx, sy, sw, sh,
-                        chrome.texWidth(), chrome.texHeight(), tint);
+            int sh = sliceSize(row, texHeight, source);
+            drawn = surface.blitRegion(texture, leftX, dy, leftW, dh, leftU, sy, leftSrcW, sh,
+                    texWidth, texHeight, tint);
+            if (drawn) {
+                drawn = surface.blitRegion(texture, middleX, dy, middleW, dh, middleU, sy,
+                        middleSrcW, sh, texWidth, texHeight, tint);
+            }
+            if (drawn) {
+                drawn = surface.blitRegion(texture, rightX, dy, rightW, dh, rightU, sy,
+                        rightSrcW, sh, texWidth, texHeight, tint);
             }
         }
         return drawn;
@@ -379,8 +426,19 @@ public final class ThemeFrameRenderer {
         }
         int tile = banner.cornerTileSize();
         int atlas = banner.cornerAtlasSize();
-        return surface.blitRegion(banner.ornateCorners(), x, y, size, size, right ? tile : 0,
-                bottom ? tile : 0, tile, tile, atlas, atlas, tint);
+        if (!banner.ornateCorners().equals(SpecialTheme.CORNERS.ornateCorners())) {
+            return surface.blitRegion(banner.ornateCorners(), x, y, size, size, right ? tile : 0,
+                    bottom ? tile : 0, tile, tile, atlas, atlas, tint);
+        }
+        int padX = Math.round(tile * CORNER_ART_PAD_X);
+        int padY = Math.round(tile * CORNER_ART_PAD_Y);
+        int sourceW = tile - padX;
+        int sourceH = tile - 2 * padY;
+        int drawW = Math.max(1, Math.round((float) size * sourceW / tile));
+        int drawH = Math.max(1, Math.round((float) size * sourceH / tile));
+        return surface.blitRegion(banner.ornateCorners(), right ? x + size - drawW : x,
+                bottom ? y + size - drawH : y, drawW, drawH, right ? tile : padX,
+                (bottom ? tile : 0) + padY, sourceW, sourceH, atlas, atlas, tint);
     }
 
     private static void drawVectorCorner(ThemeSurface surface, ThemeBanner banner, BlendedPalette palette,
@@ -416,13 +474,12 @@ public final class ThemeFrameRenderer {
             int y, int boxWidth, int height, String title) {
         int center = x + boxWidth / OPPOSITE_EDGES;
         int availableHeight = Math.max(1, height - 4);
-        boolean hasSubtitle = banner != null && banner.subtitleTex() != null;
+        boolean hasSubtitle = hasSubtitle(banner);
         int wordHeight = hasSubtitle ? Math.max(1, availableHeight / OPPOSITE_EDGES) : availableHeight;
         boolean wordmark = banner != null && drawBannerImage(surface, banner.wordmarkTex(), banner.wordmarkW(),
                 banner.wordmarkH(), center, y + 2, boxWidth, wordHeight);
         if (!wordmark) {
-            int textHeight = hasSubtitle ? availableHeight : surface.lineHeight();
-            int titleY = y + (height - textHeight) / OPPOSITE_EDGES;
+            int titleY = bannerTitleY(surface, y, height, availableHeight, hasSubtitle);
             drawBannerText(surface, title, x, y, boxWidth, height, center, titleY, palette.textPrimary);
         }
         if (hasSubtitle) {
@@ -437,12 +494,32 @@ public final class ThemeFrameRenderer {
         int titleHeight = Math.max(1, height - 4);
         boolean firstMark = drawBannerMarks(surface, first, center, y + 2, boxWidth, titleHeight, 1.0F - weight);
         boolean secondMark = drawBannerMarks(surface, second, center, y + 2, boxWidth, titleHeight, weight);
-        float textAlpha = (firstMark ? 0.0F : 1.0F - weight) + (secondMark ? 0.0F : weight);
-        if (textAlpha >= MIN_LAYER_ALPHA) {
-            int titleY = y + (height - surface.lineHeight()) / OPPOSITE_EDGES;
-            drawBannerText(surface, title, x, y, boxWidth, height, center, titleY,
-                    tintWithAlpha(palette.textPrimary, textAlpha));
+        float firstAlpha = firstMark ? 0.0F : 1.0F - weight;
+        float secondAlpha = secondMark ? 0.0F : weight;
+        int firstY = bannerTitleY(surface, y, height, titleHeight, hasSubtitle(first));
+        int secondY = bannerTitleY(surface, y, height, titleHeight, hasSubtitle(second));
+        if (firstY == secondY) {
+            firstAlpha += secondAlpha;
+            secondAlpha = 0.0F;
         }
+        if (firstAlpha >= MIN_LAYER_ALPHA) {
+            drawBannerText(surface, title, x, y, boxWidth, height, center, firstY,
+                    tintWithAlpha(palette.textPrimary, firstAlpha));
+        }
+        if (secondAlpha >= MIN_LAYER_ALPHA) {
+            drawBannerText(surface, title, x, y, boxWidth, height, center, secondY,
+                    tintWithAlpha(palette.textPrimary, secondAlpha));
+        }
+    }
+
+    private static boolean hasSubtitle(ThemeBanner banner) {
+        return banner != null && banner.subtitleTex() != null;
+    }
+
+    private static int bannerTitleY(ThemeSurface surface, int y, int height, int titleHeight,
+            boolean hasSubtitle) {
+        int textHeight = hasSubtitle ? titleHeight : surface.lineHeight();
+        return y + (height - textHeight) / OPPOSITE_EDGES;
     }
 
     private static void drawBannerText(ThemeSurface surface, String title, int x, int y, int boxWidth, int height,
@@ -480,7 +557,7 @@ public final class ThemeFrameRenderer {
             return false;
         }
         int tint = whiteWithAlpha(alpha);
-        boolean hasSubtitle = banner.subtitleTex() != null;
+        boolean hasSubtitle = hasSubtitle(banner);
         int wordHeight = hasSubtitle ? Math.max(1, height / OPPOSITE_EDGES) : height;
         boolean drewWord = drawBannerImage(surface, banner.wordmarkTex(), banner.wordmarkW(), banner.wordmarkH(),
                 center, y, width, wordHeight, tint);
@@ -491,13 +568,23 @@ public final class ThemeFrameRenderer {
         return drewWord;
     }
 
-    private static void drawSky(ThemeSurface surface, ThemeBackdrop.BackdropContext ctx, BlendedPalette palette) {
+    static void drawSky(ThemeSurface surface, ThemeBackdrop.BackdropContext ctx, BlendedPalette palette) {
+        drawSky(surface, ctx, palette, 0);
+    }
+
+    static void drawOpaqueSky(ThemeSurface surface, ThemeBackdrop.BackdropContext ctx, BlendedPalette palette) {
+        drawSky(surface, ctx, palette, ~RGB_MASK);
+    }
+
+    private static void drawSky(ThemeSurface surface, ThemeBackdrop.BackdropContext ctx, BlendedPalette palette,
+            int alphaMask) {
         int width = ctx.screenWidth();
         int height = ctx.screenHeight();
         if (width > 0 && height > 0) {
             int middle = height / OPPOSITE_EDGES;
-            surface.gradient(0, 0, width, middle, palette.backdropTop, palette.backdropMid);
-            surface.gradient(0, middle, width, height, palette.backdropMid, palette.backdropBottom);
+            surface.gradient(0, 0, width, middle, palette.backdropTop | alphaMask, palette.backdropMid | alphaMask);
+            surface.gradient(0, middle, width, height, palette.backdropMid | alphaMask,
+                    palette.backdropBottom | alphaMask);
         }
     }
 
@@ -510,10 +597,13 @@ public final class ThemeFrameRenderer {
         }
         int tint = whiteWithAlpha(ctx.blendAlpha() * texture.maxAlpha());
         double shift = ctx.displayScrollPx() * texture.scrollParallax();
-        switch (texture.fitMode()) {
-            case COVER -> drawCover(surface, texture, width, height, shift, tint);
-            case TILE -> drawTiles(surface, texture, width, height, shift, tint);
-            case HORIZON_BAND -> drawHorizon(surface, texture, ctx, shift, tint);
+        ThemeBackdrop.FitMode fit = texture.fitMode();
+        if (fit == ThemeBackdrop.FitMode.COVER) {
+            drawCover(surface, texture, width, height, shift, tint);
+        } else if (fit == ThemeBackdrop.FitMode.TILE) {
+            drawTiles(surface, texture, width, height, shift, tint);
+        } else if (fit == ThemeBackdrop.FitMode.HORIZON_BAND) {
+            drawHorizon(surface, texture, ctx, shift, tint);
         }
     }
 

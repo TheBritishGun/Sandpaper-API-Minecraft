@@ -1,0 +1,18 @@
+package dev.sandpaper.api.vk;
+
+public enum BridgeStatus {
+    OK,
+    NOT_AVAILABLE,
+    NOT_VULKAN,
+    WRONG_THREAD,
+    DEVICE_LOST,
+    NO_COMMAND_BUFFER,
+    INSIDE_RENDER_PASS,
+    OUTSIDE_RENDER_PASS,
+    NOT_GRANTED,
+    NOT_READY,
+    NOT_OWNER,
+    REJECTED_BUDGET,
+    REJECTED_LIMIT,
+    BAD_ARGUMENT
+}
