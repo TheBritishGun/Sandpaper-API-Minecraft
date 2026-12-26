@@ -3,6 +3,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -61,19 +62,33 @@ public final class WorkPool implements AutoCloseable {
         private volatile boolean inSubmit;
         private Priority priority;
         private volatile boolean inCompleted;
+        private boolean applyFree;
         private long landedTick;
         private Task<?> nextSwept;
         Task(WorkPool pool, Owner owner, Receipt receipt, long generation,
              long ownerGeneration, Supplier<T> compute, Consumer<T> apply,
              Runnable onDrop, Consumer<T> onComputedDrop, Priority priority, long stampNanos, boolean timed) {
+            this(pool, owner, receipt, generation, ownerGeneration, compute, apply,
+                    onDrop, onComputedDrop, priority, stampNanos, timed, false);
+        }
+        Task(WorkPool pool, Owner owner, Receipt receipt, long generation,
+             long ownerGeneration, Supplier<T> compute, Consumer<T> apply,
+             Runnable onDrop, Consumer<T> onComputedDrop, Priority priority, long stampNanos, boolean timed,
+             boolean applyFree) {
             this.pool = pool;
             this.owner = owner;
             this.receipt = receipt;
             load(generation, ownerGeneration, compute, apply, onDrop, onComputedDrop,
-                    priority, stampNanos, timed);
+                    priority, stampNanos, timed, applyFree);
         }
         void load(long generation, long ownerGeneration, Supplier<T> compute, Consumer<T> apply,
                   Runnable onDrop, Consumer<T> onComputedDrop, Priority priority, long stampNanos, boolean timed) {
+            load(generation, ownerGeneration, compute, apply, onDrop, onComputedDrop,
+                    priority, stampNanos, timed, false);
+        }
+        void load(long generation, long ownerGeneration, Supplier<T> compute, Consumer<T> apply,
+                  Runnable onDrop, Consumer<T> onComputedDrop, Priority priority, long stampNanos, boolean timed,
+                  boolean applyFree) {
             this.compute = compute;
             this.apply = apply;
             this.onDrop = onDrop;
@@ -81,6 +96,7 @@ public final class WorkPool implements AutoCloseable {
             this.stampNanos = stampNanos;
             this.timed = timed;
             this.priority = priority;
+            this.applyFree = applyFree;
             value = null;
             inSubmit = true;
             inCompleted = false;
@@ -179,11 +195,23 @@ public final class WorkPool implements AutoCloseable {
             }
         }
         void finish() {
-            boolean reserved = onDrop != null || onComputedDrop != null;
+            boolean reserved = !applyFree && (onDrop != null || onComputedDrop != null);
             release();
             endReceipt();
             if (reserved) {
                 pool.callbackTasks.decrementAndGet();
+            }
+        }
+        void runDirectDrop() {
+            Runnable callback = onDrop;
+            release();
+            endReceipt();
+            if (callback != null) {
+                try {
+                    callback.run();
+                } catch (Throwable crashed) {
+                    pool.reportDropFailure(owner, crashed);
+                }
             }
         }
         void endUnrun() {
@@ -207,7 +235,11 @@ public final class WorkPool implements AutoCloseable {
                 markDroppedUnrun(this);
                 pool.cancelledBeforeRunning.incrementAndGet();
                 pool.discarded.incrementAndGet();
-                dropped();
+                if (applyFree) {
+                    runDirectDrop();
+                } else {
+                    dropped();
+                }
                 return;
             }
             timed = timed && pool.isTimingEnabled();
@@ -223,11 +255,14 @@ public final class WorkPool implements AutoCloseable {
                 worker.begin(owner.name());
             }
             boolean warmup = apply == WARMUP;
+            boolean detached = applyFree;
+            pool.runningWorkers.incrementAndGet();
             try {
                 value = compute.get();
             } catch (Throwable crashed) {
                 crash = crashed;
             } finally {
+                pool.runningWorkers.decrementAndGet();
                 if (worker != null) {
                     worker.end();
                 }
@@ -244,8 +279,17 @@ public final class WorkPool implements AutoCloseable {
                 if (receipt != null) {
                     receipt.crashed = true;
                 }
-                dropped();
+                if (detached) {
+                    runDirectDrop();
+                } else {
+                    dropped();
+                }
                 pool.reportComputeFailure(owner, crash);
+                return;
+            }
+            if (detached) {
+                proceed(RUNNING, DONE);
+                finish();
                 return;
             }
             if (stale()) {
@@ -368,6 +412,7 @@ public final class WorkPool implements AutoCloseable {
     private final AtomicLong epoch = new AtomicLong();
     private final Thread[] workerThreads;
     private final AtomicInteger liveWorkers = new AtomicInteger();
+    private final AtomicInteger runningWorkers = new AtomicInteger();
     private final AtomicInteger peakWorkers = new AtomicInteger();
     // Serializes queue admission, worker demand, and shutdown.
     private final ReentrantLock stopLock = new ReentrantLock();
@@ -432,7 +477,9 @@ public final class WorkPool implements AutoCloseable {
                 chain = first.nextSwept;
                 first.nextSwept = null;
                 markDroppedUnrun(first);
-                if (first.queueDropped()) {
+                if (first.applyFree) {
+                    first.runDirectDrop();
+                } else if (first.queueDropped()) {
                     queuedCallback = true;
                 }
                 count++;
@@ -719,6 +766,160 @@ public final class WorkPool implements AutoCloseable {
         return submitAs(owner, priority, compute, apply, receipt,
                 Objects.requireNonNull(onDrop, "onDrop"), Objects.requireNonNull(onComputedDrop, "onComputedDrop"));
     }
+    /**
+     * Runs worker-only work on a pool worker without reserving or pushing into the render-thread completed ring.
+     */
+    public boolean execute(String owner, Runnable work) {
+        return execute(owner, Priority.NORMAL, work, null);
+    }
+    public boolean execute(String owner, Priority priority, Runnable work) {
+        return execute(owner, priority, work, null);
+    }
+    /**
+     * Runs worker-only work without touching the completed ring or render wake hook. If the task is refused,
+     * cancelled before starting, or throws, {@code onDrop} (when non-null) runs directly on that thread once.
+     */
+    public boolean execute(String owner, Priority priority, Runnable work, Runnable onDrop) {
+        return execute(owner, priority, work, onDrop, true);
+    }
+    private boolean execute(String owner, Priority priority, Runnable work, Runnable onDrop, boolean reportRefusal) {
+        checkOwner(owner);
+        Objects.requireNonNull(priority, "priority");
+        Objects.requireNonNull(work, "work");
+        if (stopping) {
+            refuse(REFUSED_STOPPED, reportRefusal);
+            dropWithoutAdmission(owner, onDrop);
+            return false;
+        }
+        long generation = epoch.get();
+        boolean timed = isTimingEnabled();
+        long stampNanos = timed ? clock.getAsLong() : 0L;
+        Owner resolvedOwner = ownerFor(owner);
+        long ownerGeneration = resolvedOwner.generation.get();
+        Task<Void> task = new Task<>(this, resolvedOwner, null, generation, ownerGeneration,
+                () -> {
+                    work.run();
+                    return null;
+                }, null, onDrop, null, priority, stampNanos, timed, true);
+        try {
+            int admission = enqueue(task);
+            if (admission == ADMITTED) {
+                finishAdmission(resolvedOwner, true);
+                if (submitRefusalReported.get()) {
+                    submitRefusalReported.set(false);
+                }
+                return true;
+            }
+            task.claim(Task.QUEUED);
+            task.release();
+            finishAdmission(resolvedOwner, false);
+            refuse(admission, reportRefusal);
+            invokeDirectDrop(resolvedOwner, onDrop);
+            return false;
+        } finally {
+            task.inSubmit = false;
+        }
+    }
+    private void dropWithoutAdmission(String ownerName, Runnable onDrop) {
+        if (onDrop == null) {
+            return;
+        }
+        Owner owner = ownerFor(ownerName);
+        invokeDirectDrop(owner, onDrop);
+        finishAdmission(owner, false);
+    }
+    private void invokeDirectDrop(Owner owner, Runnable onDrop) {
+        if (onDrop == null) {
+            return;
+        }
+        try {
+            onDrop.run();
+        } catch (Throwable crashed) {
+            reportDropFailure(owner, crashed);
+        }
+    }
+    /**
+     * Deadlock-free caller-participating parallel loop. Dispatches up to currently idle pool workers as apply-free
+     * helpers; the calling thread executes shards alongside them and waits only for helpers that already claimed a
+     * shard. Safe to invoke from inside pool worker threads even at full pool saturation.
+     */
+    public void runParallel(String owner, Priority priority, int count, IntConsumer task) {
+        runParallel(owner, priority, count, task, Integer.MAX_VALUE);
+    }
+    public void runParallel(String owner, Priority priority, int count, IntConsumer task, int maxHelpers) {
+        checkOwner(owner);
+        Objects.requireNonNull(priority, "priority");
+        Objects.requireNonNull(task, "task");
+        if (count <= 0) {
+            return;
+        }
+        if (count == 1 || maxHelpers <= 0 || stopping) {
+            for (int i = 0; i < count; i++) {
+                task.accept(i);
+            }
+            return;
+        }
+        int idle = Math.max(0, threads - runningWorkers.get());
+        int helpers = Math.min(count - 1, Math.min(maxHelpers, idle));
+        if (helpers <= 0) {
+            for (int i = 0; i < count; i++) {
+                task.accept(i);
+            }
+            return;
+        }
+        final AtomicInteger next = new AtomicInteger(0);
+        final AtomicInteger remaining = new AtomicInteger(count);
+        final AtomicReference<Throwable> firstError = new AtomicReference<>();
+        final Object doneLock = new Object();
+        final Runnable worker = () -> {
+            while (true) {
+                int i = next.getAndIncrement();
+                if (i >= count) {
+                    return;
+                }
+                try {
+                    if (firstError.get() == null) {
+                        task.accept(i);
+                    }
+                } catch (Throwable t) {
+                    firstError.compareAndSet(null, t);
+                } finally {
+                    if (remaining.decrementAndGet() == 0) {
+                        synchronized (doneLock) {
+                            doneLock.notifyAll();
+                        }
+                    }
+                }
+            }
+        };
+        for (int h = 0; h < helpers; h++) {
+            if (!execute(owner, priority, worker, null, false)) {
+                break;
+            }
+        }
+        worker.run();
+        boolean interrupted = false;
+        synchronized (doneLock) {
+            while (remaining.get() > 0) {
+                try {
+                    doneLock.wait();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        Throwable err = firstError.get();
+        if (err != null) {
+            throw WorkPool.<RuntimeException>unchecked(err);
+        }
+    }
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> X unchecked(Throwable failure) throws X {
+        throw (X) failure;
+    }
     private static void checkOwner(String owner) {
         boolean blankButNotTheUnownedSentinel = owner != null
                 && owner.isBlank() && !owner.isEmpty();
@@ -960,8 +1161,11 @@ public final class WorkPool implements AutoCloseable {
         }
     }
     private boolean refuse(int admission) {
+        return refuse(admission, true);
+    }
+    private boolean refuse(int admission, boolean report) {
         rejected.incrementAndGet();
-        if (admission != REFUSED_START_FAILED) {
+        if (report && admission != REFUSED_START_FAILED) {
             reportSubmitRefusalOnce(admission);
         }
         return false;
@@ -1138,18 +1342,20 @@ public final class WorkPool implements AutoCloseable {
             try {
                 dropped.runDrop();
             } catch (Throwable crashed) {
-                Owner owner = dropped.owner();
-                long verdict = owner.dropFailures.admit(clock.getAsLong());
-                if (verdict == 0L) {
-                    CoreLog.error("Work pool drop callback failed" + owner.logSuffix(), crashed);
-                } else if (verdict > 0L) {
-                    CoreLog.error(owner.dropFailures.key() + ": " + verdict
-                            + " more in the last 60 s; latest: Work pool drop callback failed"
-                            + owner.logSuffix(), crashed);
-                }
+                reportDropFailure(dropped.owner(), crashed);
             }
         }
         return ran;
+    }
+    private void reportDropFailure(Owner owner, Throwable crashed) {
+        long verdict = owner.dropFailures.admit(clock.getAsLong());
+        if (verdict == 0L) {
+            CoreLog.error("Work pool drop callback failed" + owner.logSuffix(), crashed);
+        } else if (verdict > 0L) {
+            CoreLog.error(owner.dropFailures.key() + ": " + verdict
+                    + " more in the last 60 s; latest: Work pool drop callback failed"
+                    + owner.logSuffix(), crashed);
+        }
     }
     private boolean enterClientDrain() {
         return draining.compareAndSet(false, true);
